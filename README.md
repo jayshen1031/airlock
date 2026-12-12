@@ -5,7 +5,8 @@
 
 ## 开始使用
 
-需要 Python 3.11+、Git，以及已安装并登录、可在 runtime 的终端中调用的审核 CLI（`claude` 或 `codex`）。
+支持在 Codex、Claude Code 和 Antigravity（`agy`）AI runtime 中使用。
+需要 Python 3.11+ 和 Git。运行双向互审时，当前终端应能调用已登录的 `codex` 和 `agy`。
 当前 AI runtime 需要能读取本地文件并执行终端命令。
 
 **1. 把 Airlock clone 到项目旁边，首次安装命令。**
@@ -30,15 +31,20 @@ workspace/
 
 **2. 在目标项目的 AI runtime 中说：**
 
-> 用 Airlock 审核当前未提交的改动。工具在 `../airlock`，先读它的 README，
-> 再调用 `airlock review`，让 Claude 独立审核；按报告汇总合理、不合理和建议。
+> 用 Airlock 审核当前改动。写代码的是 Codex，请让 agy 独立评审，并给我评审报告。
 
-也可以将 Claude 换成 Codex；通常选择与当前写代码的 Agent 不同的审核方。
-首次说明路径后，后续可以直接说「用 Airlock 审核」。
+传入实际作者即可选择搭档。Codex 的改动交给 agy，agy 的改动交给 Codex。
 
-若希望同时修复，请明确授权：
+```bash
+airlock review --writer codex --task "审核 Codex 当前的改动"
+airlock review --writer agy --task "审核 agy 当前的改动"
+```
 
-> 用 Airlock 审核并修复当前改动，Codex 修改、Claude 审核，最多修复三轮。
+需要写入修复时，使用有轮数限制的 repair 命令。下面由 agy 修改、Codex 评审。
+
+```bash
+airlock repair --writer agy --max-iterations 3 --task "修复当前改动中的问题"
+```
 
 ## Runtime 执行约定
 

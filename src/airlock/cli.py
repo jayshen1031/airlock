@@ -6,11 +6,14 @@ import argparse
 import sys
 from pathlib import Path
 
-from airlock.adapters import ClaudeAdapter, CodexAdapter, ProviderError
+from airlock.adapters import AgyAdapter, ClaudeAdapter, CodexAdapter, ProviderError
 from airlock.git_workspace import GitWorkspaceError
 from airlock.models import ReviewResult, Verdict
 from airlock.repair import repair_repository
 from airlock.review import ReviewerMutationError, review_repository
+
+
+PEER_REVIEWER = {"codex": "agy", "agy": "codex"}
 
 
 EXIT_APPROVED = 0
@@ -26,7 +29,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subcommands = parser.add_subparsers(dest="command", required=True)
     review = subcommands.add_parser("review", help="review current Git changes")
-    review.add_argument("--reviewer", choices=("claude", "codex"), required=True)
+    selection = review.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--writer", choices=tuple(PEER_REVIEWER),
+                           help="review the author's changes with the other member of the Codex/agy pair")
+    selection.add_argument("--reviewer", choices=("codex", "agy", "claude"),
+                           help="explicit reviewer for a standalone review")
     review.add_argument(
         "--task",
         default="Review the current repository changes.",
@@ -37,8 +44,8 @@ def build_parser() -> argparse.ArgumentParser:
     repair = subcommands.add_parser(
         "repair", help="review and run a bounded findings-driven repair loop"
     )
-    repair.add_argument("--writer", choices=("claude", "codex"), required=True)
-    repair.add_argument("--reviewer", choices=("claude", "codex"), required=True)
+    repair.add_argument("--writer", choices=tuple(PEER_REVIEWER), required=True)
+    repair.add_argument("--reviewer", choices=tuple(PEER_REVIEWER), help="defaults to the writer's peer")
     repair.add_argument("--task", required=True)
     repair.add_argument("--cwd", type=Path, default=Path.cwd())
     repair.add_argument("--timeout", type=float, default=600)
@@ -66,13 +73,14 @@ def _print_result(result: ReviewResult, run_path: Path) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    adapters = {"claude": ClaudeAdapter, "codex": CodexAdapter}
+    adapters = {"claude": ClaudeAdapter, "codex": CodexAdapter, "agy": AgyAdapter}
+    reviewer = args.reviewer or PEER_REVIEWER[args.writer]
     try:
         if args.command == "review":
             result, store = review_repository(
                 repository=args.cwd,
                 task=args.task,
-                adapter=adapters[args.reviewer](),
+                adapter=adapters[reviewer](),
                 timeout_seconds=args.timeout,
             )
         else:
@@ -80,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
                 repository=args.cwd,
                 task=args.task,
                 writer=adapters[args.writer](),
-                reviewer=adapters[args.reviewer](),
+                reviewer=adapters[reviewer](),
                 max_iterations=args.max_iterations,
                 timeout_seconds=args.timeout,
             )
