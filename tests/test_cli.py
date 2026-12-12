@@ -51,7 +51,9 @@ def test_cli_prints_recovery_artifact(monkeypatch, capsys, tmp_path: Path) -> No
     assert f"Artifacts: {recovery}" in capsys.readouterr().out
 
 
-def test_cli_repair_routes_writer_and_reviewer(monkeypatch) -> None:
+@pytest.mark.parametrize(("writer", "peer"), [("codex", "agy"), ("agy", "codex")])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_cli_repair_routes_writer_and_reviewer(monkeypatch, writer, peer, explicit) -> None:
     captured = {}
 
     def fake_repair(**kwargs):
@@ -63,10 +65,8 @@ def test_cli_repair_routes_writer_and_reviewer(monkeypatch) -> None:
         cli.main(
             [
                 "repair",
-                "--writer",
-                "codex",
-                "--reviewer",
-                "claude",
+                "--writer", writer,
+                *(["--reviewer", peer] if explicit else []),
                 "--task",
                 "fix it",
                 "--max-iterations",
@@ -75,6 +75,28 @@ def test_cli_repair_routes_writer_and_reviewer(monkeypatch) -> None:
         )
         == cli.EXIT_APPROVED
     )
-    assert captured["writer"].executable == "codex"
-    assert captured["reviewer"].executable == "claude"
+    assert captured["writer"].executable == writer
+    assert captured["reviewer"].executable == peer
     assert captured["max_iterations"] == 2
+
+@pytest.mark.parametrize(("writer", "peer"), [("codex", "agy"), ("agy", "codex")])
+def test_review_known_author_runs_only_peer_without_repair(monkeypatch, writer, peer):
+    calls = []
+    def review(**kwargs):
+        calls.append(kwargs["adapter"].executable)
+        return ReviewResult(Verdict.BLOCKED, "peer unavailable"), Store()
+
+    monkeypatch.setattr(cli, "review_repository", review)
+    assert cli.main(["review", "--writer", writer]) == cli.EXIT_BLOCKED
+    assert calls == [peer]
+
+
+@pytest.mark.parametrize("args", [
+    ["review", "--writer", "claude"],
+    ["review", "--writer", "agy", "--reviewer", "agy"],
+    ["repair", "--writer", "claude", "--task", "repair"],
+    ["repair", "--writer", "agy", "--reviewer", "claude", "--task", "repair"],
+])
+def test_cross_review_rejects_incompatible_roles(args):
+    with pytest.raises(SystemExit):
+        cli.main(args)

@@ -31,11 +31,10 @@ python -m pip install --editable .
 ```
 
 On Windows, activate the environment with `.venv\Scripts\activate` instead.
-Confirm Airlock and the provider CLIs are available:
+For Codex/agy peer review, confirm both CLIs are installed and authenticated:
 
 ```bash
 airlock --help
-claude --version
 codex --version
 agy --help
 ```
@@ -187,9 +186,11 @@ source directory:
 cd your-project
 
 airlock review \
-  --reviewer claude \
+  --reviewer agy \
   --task "Refactor authentication without changing token semantics"
 ```
+
+For a known author, pass `--writer codex` to route to agy, or `--writer agy` to route to Codex. Review-only dispatch never invokes a writer. A blocked peer leaves the review blocked. Explicit standalone reviews can still name their required reviewer with `--reviewer`.
 
 Use Codex as the independent reviewer instead:
 
@@ -201,7 +202,7 @@ Use Antigravity CLI as reviewer or writer:
 
 ```bash
 airlock review --reviewer agy --task "Fix issue #42"
-airlock repair --writer agy --reviewer claude --max-iterations 3 --task "Fix issue #42"
+airlock repair --writer agy --reviewer codex --max-iterations 3 --task "Fix issue #42"
 airlock repair --writer codex --reviewer agy --max-iterations 3 --task "Fix issue #42"
 ```
 
@@ -287,7 +288,7 @@ Run an explicitly authorized, bounded repair loop:
 ```bash
 airlock repair \
   --writer codex \
-  --reviewer claude \
+  --reviewer agy \
   --max-iterations 3 \
   --task "Fix issue #42 without changing the public API"
 ```

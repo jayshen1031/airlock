@@ -8,11 +8,13 @@ from pathlib import Path
 
 
 READ_PATHS = {
+    "read_file": "Path",
     "view_file": "AbsolutePath",
     "grep_search": "SearchPath",
     "list_dir": "DirectoryPath",
 }
 WRITE_PATHS = {
+    "edit_file": "Path",
     "replace_file_content": "TargetFile",
     "multi_replace_file_content": "TargetFile",
     "write_to_file": "TargetFile",
@@ -51,7 +53,7 @@ def main() -> None:
         if sys.argv[2] == "activate":
             active.write_text("active", encoding="utf-8")
             decision = {"injectSteps": [{"ephemeralMessage": (
-                "Airlock permits finish for returning results, and only view_file, grep_search, list_dir within "
+                "Airlock permits finish for returning results, and only read_file, view_file, grep_search, list_dir within "
                 + config["root"]
                 + ("; file edits within that repository are also permitted." if config["writing"] else
                    ". All writes are forbidden.")

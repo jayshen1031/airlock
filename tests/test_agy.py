@@ -80,7 +80,7 @@ def test_agy_requires_read_schema(tmp_path):
         AgyAdapter().command(AgentRequest('review', tmp_path, None, 10))
 
 
-@pytest.mark.parametrize('writer,reviewer', [('agy', 'codex'), ('claude', 'agy')])
+@pytest.mark.parametrize('writer,reviewer', [('agy', 'codex'), ('codex', 'agy')])
 def test_cli_agy_repair_routing(monkeypatch, writer, reviewer):
     def repair(**kwargs):
         assert kwargs['writer'].executable == writer
@@ -172,3 +172,26 @@ def test_agy_gate_allows_structured_result_submission(tmp_path):
     from airlock.adapters.agy_gate import allowed_tool
     assert allowed_tool({'name': 'finish', 'args': {'verdict': 'blocked'}}, tmp_path, False)
     assert not allowed_tool({'name': 'finish', 'args': 'invalid'}, tmp_path, False)
+
+
+@pytest.mark.parametrize(("name", "writing", "allowed"), [
+    ("read_file", False, True), ("read_file", True, True),
+    ("edit_file", False, False), ("edit_file", True, True),
+])
+def test_agy_current_file_calls_retain_the_original_scope(tmp_path, name, writing, allowed):
+    from airlock.adapters.agy_gate import allowed_tool
+
+    root = tmp_path / "project"
+    root.mkdir()
+    def call(path):
+        args = {"Path": str(path)}
+        if name == "edit_file":
+            args.update(Target="old", Replacement="new")
+        return {"name": name, "args": args}
+
+    assert allowed_tool(call(root / "example.txt"), root, writing) is allowed
+    assert not allowed_tool(call(tmp_path / "outside.txt"), root, writing)
+    assert not allowed_tool({"name": name, "args": {}}, root, writing)
+    if name == "edit_file":
+        assert not allowed_tool(call(root / ".airlock" / "runs" / "state.json"), root, writing)
+        assert not allowed_tool(call(root / ".git" / "config"), root, writing)
