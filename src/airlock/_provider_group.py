@@ -20,6 +20,8 @@ def main():
         # abrupt death, independent of the provider's stdin and output pipes.
         with selectors.DefaultSelector() as monitor:
             monitor.register(controller, selectors.EVENT_READ)
+            if not monitor.select(max(0, deadline - time.monotonic())) or os.read(controller, 1) != b"1":
+                return
             if monitor.select(0) or time.monotonic() >= deadline:
                 return
             executable, descriptor = sys.argv[4], int(sys.argv[5])

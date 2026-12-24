@@ -21,7 +21,7 @@ def test_public_registry_composes(tmp_path, capsys):
         assert spec["inputs"] and spec["output"] and spec["effect"]
         registered[spec["id"]] = fn
     register(consume)
-    assert len(registered) == len(REGISTRY) == 9
+    assert len(registered) == len(REGISTRY) == 12
     assert main(["capabilities"]) == 0
     assert {s["id"] for s in json.loads(capsys.readouterr().out)} == registered.keys()
     plan = example(tmp_path)

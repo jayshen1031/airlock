@@ -12,7 +12,7 @@ from .journal import Halt, InvalidRecord, commit, restore
 from .provider_errors import ProviderErrorKind, classify_provider_error
 
 
-def execute(run, key, request, call, guard, *, retry=False, sleep=time.sleep):
+def execute(run, key, request, call, guard, *, after=None, retry=False, sleep=time.sleep):
     """guard() checks the *live* identity. Never retry a write or an unknown dispatch."""
     previous = None
     for number in range(1, 4):
@@ -34,7 +34,7 @@ def execute(run, key, request, call, guard, *, retry=False, sleep=time.sleep):
                 outcome = {"value": value}
             run.verify()
             try:
-                guard()
+                (after or guard)()
             except (ValueError, RuntimeError, OSError, Halt):
                 outcome = {"error": "workspace_or_binding_changed", "retryable": False,
                            "evidence": outcome}
@@ -63,7 +63,7 @@ def run_child(run, attempt, request, command, *, launch=None):
         prompt.write(request.prompt.encode("utf-8"))
         prompt.seek(0)
         run.check()
-        with owned_process(command, request.cwd, deadline, stdin=prompt, launch=launch) as owner:
+        with owned_process(command, request.cwd, deadline, stdin=prompt, launch=launch, permit=run.launch) as owner:
             out, err, timed_out = _communicate(run, attempt, command, owner.process, deadline, owner.live)
             run.check()
             pid, exit_code, expired = owner.status()

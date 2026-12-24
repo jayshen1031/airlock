@@ -81,6 +81,14 @@ class LocalProvider:
             return run_child(run, key, request, command, launch=launch)
 
 
+def _invoke(run, key, provider, request):
+    # Built-in commands wait for Journal.launch in the isolated owner.
+    # An injected adapter has no subprocess permit, so check at its boundary.
+    if type(provider) is not LocalProvider:
+        run.preflight()
+    return provider.invoke(run, key, request)
+
+
 def read_packet(run, key, provider, prompt, schema, timeout, attachment):
     with TemporaryDirectory(prefix="airlock-review-") as directory:
         root = Path(directory).resolve()
@@ -92,15 +100,13 @@ def read_packet(run, key, provider, prompt, schema, timeout, attachment):
         before = _artifact_fingerprint((root,))
         request = AgentRequest(prompt, root, path, timeout)
         try:
-            evidence = provider.invoke(run, key, request)
+            evidence = _invoke(run, key, provider, request)
         finally:
             require(before == _artifact_fingerprint((root,)), "reviewer changed packet")
-        require(evidence["exit_code"] == 0 and not evidence["timed_out"], "provider failed")
         return evidence
 
 
 def output(evidence):
-    require(not evidence.get("invalid_encoding"), "invalid response encoding")
     value = strict_json(evidence["output"])
     require(type(value) is dict, "invalid provider response")
     if "structured_output" not in value and not isinstance(value.get("result"), str):
@@ -128,4 +134,4 @@ def output(evidence):
 
 def write_repair(run, key, provider, root, prompt, timeout):
     request = AgentRequest(prompt, root, None, timeout, AgentMode.WRITE)
-    return provider.invoke(run, key, request)
+    return _invoke(run, key, provider, request)

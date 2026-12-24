@@ -39,9 +39,9 @@ def metrics(run):
         calls.append({"key": key, "duration_seconds": data.get("duration_seconds"),
                       "usage": usage, "cost_usd": cost, "error": response.get("error"),
                       "outcome_unknown": unknown})
-    return {"dispatch_intents": len(calls), "calls": calls, "reused": reused, "units": total,
+    return {"canceled": run.canceled, "dispatch_intents": len(calls), "calls": calls, "reused": reused, "units": total,
             "reuse_fraction": reused / total if total else None,
-            "first_record": times[0], "last_record": times[1], "elapsed_seconds": times[1] - times[0]}
+            "first_record": times[0], "last_record": times[1], "elapsed_seconds": times[1] - times[0] if times[0] is not None else None}
 
 
 def progress(run):

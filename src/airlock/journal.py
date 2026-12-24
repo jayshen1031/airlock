@@ -13,6 +13,11 @@ from .inventory import PlannedWorkspace, digest, encode, require, strict_json
 from .run_store import RunStore
 
 
+def same_record(left, right):
+    """Use the exact type-sensitive representation used by journal digests."""
+    return encode(left) == encode(right)
+
+
 class InvalidRecord(ValueError):
     """The proposed value cannot survive durable serialization."""
 
@@ -55,41 +60,58 @@ def cancel(repository, run_id):
 
 
 class Journal:
-    def __init__(self, store, conn, identity, token):
+    def __init__(self, store, conn, identity, token, *, audit=False):
+        self.authorize = self.check
+        self.preflight = self.check
         self.store = store
         self.conn = conn
         self.identity = identity
         self.token = token
         self.records = {}
         self.head = ""
-        self._read()
+        self._read(audit=audit)
 
-    def _owner(self):
+    def _owner(self, *, audit=False):
         self.store._verify_directory()
         info = (self.store.path / "journal.sqlite3").lstat()
         require((info.st_dev, info.st_ino) == self.identity, "journal replaced")
-        row = self.conn.execute("SELECT token,canceled,head FROM owner WHERE run=?",
+        row = self.conn.execute("SELECT token,canceled,head,status FROM owner WHERE run=?",
                                 (self.store.run_id,)).fetchone()
         require(row and (self.token is None or self.token == row[0]), "stale run owner")
-        if row[1]:
+        self.canceled = bool(row[1])
+        self.status = "canceled" if self.canceled else row[3]
+        if self.canceled and not audit:
             raise Halt("canceled")
         return row[2]
 
-    def check(self):
-        require(self._owner() == self.head, "journal changed")
+    def check(self, *, audit=False):
+        require(self._owner(audit=audit) == self.head, "journal changed")
 
-    def _read(self):
+    def _read(self, *, audit):
         for seq, name, body, created, token, fingerprint in self.conn.execute(
                 "SELECT * FROM log ORDER BY seq"):
             require(seq == len(self.records) + 1 and fingerprint == digest(
                 [self.store.run_id, self.head, seq, name, body, created, token]), "invalid checkpoint")
             self.records[name] = strict_json(body)
             self.head = fingerprint
-        self.check()
+        self.check(audit=audit)
 
-    def verify(self):
-        fresh = Journal(self.store, self.conn, self.identity, self.token)
-        require(fresh.head == self.head and fresh.records == self.records, "checkpoint changed")
+    def verify(self, *, audit=False):
+        fresh = Journal(self.store, self.conn, self.identity, self.token, audit=audit)
+        require(fresh.head == self.head and same_record(fresh.records, self.records), "checkpoint changed")
+        return fresh
+
+    @contextmanager
+    def launch(self):
+        # Serialize the launch permit and cancel transaction. Never hold the
+        # database lock for the duration of a test or model invocation.
+        self.preflight()
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self.check()
+            self.authorize()
+            self.check()
+            yield
 
     def put(self, name, value, *, status="running"):
         require(self.token is not None, "strict replay has no such evidence: " + name)
@@ -134,9 +156,11 @@ def lease(store, *, create=False, readonly=False):
         if not readonly:
             token = uuid.uuid4().hex
             with conn:
-                conn.execute("UPDATE owner SET token=?,pid=? WHERE run=?",
-                             (token, os.getpid(), store.run_id))
-        run = Journal(store, conn, identity, token)
+                changed = conn.execute("UPDATE owner SET token=?,pid=? WHERE run=? AND canceled=0",
+                                       (token, os.getpid(), store.run_id))
+                if not changed.rowcount:
+                    raise Halt("canceled or missing run")
+        run = Journal(store, conn, identity, token, audit=readonly)
         yield run
     finally:
         if conn:
@@ -144,26 +168,44 @@ def lease(store, *, create=False, readonly=False):
         os.close(fd)
 
 
+def inspect_checkpoint(repository, run_id):
+    """Read verified facts only. Never claim a lease, repair or issue a verdict."""
+    from .accounting import metrics, progress
+    root = PlannedWorkspace(Path(repository)).root
+    require(type(run_id) is str and run_id, "missing run identity")
+    with lease(RunStore(root, resume=run_id), readonly=True) as run:
+        protocol = run.records.get("start", {}).get("runtime", {}).get("protocol")
+        return {"run": run_id, "protocol": protocol, "head": run.head, "canceled": run.canceled,
+                "status": run.status, "metrics": metrics(run), "coverage": progress(run)}
+
+
+def _binding(run, key):
+    return {"request": digest(run.records[key + "/intent"]),
+            "response": digest(run.records[key + "/response"])}
+
+
 def commit(run, key, request, result):
     """Only a durable, scoped response can become a completed call."""
-    require(run.records.get(key + "/intent") == request and run.records.get(key + "/response") == result,
-            "unbound response")
-    return run.put(key + "/commit", {"request": digest(request), "response": digest(result)})
+    run.verify()
+    require(key + "/intent" in run.records and key + "/response" in run.records
+            and same_record(run.records[key + "/intent"], request)
+            and same_record(run.records[key + "/response"], result), "unbound response")
+    return run.put(key + "/commit", _binding(run, key))
 
 
 def restore(run, key, request):
-    run.check()
-    intent = run.records.get(key + "/intent")
-    if intent is None:
+    run.verify()
+    if key + "/intent" not in run.records:
         require(run.token is not None, "missing replay checkpoint")
         return None
-    require(intent == request, "request identity changed")
+    intent = run.records[key + "/intent"]
+    require(same_record(intent, request), "request identity changed")
     result = run.records.get(key + "/response")
     if result is None:
         raise Halt("outcome unknown, reconcile before continuing: " + key)
     receipt = run.records.get(key + "/commit")
     if receipt is None:
-        commit(run, key, request, result)
+        commit(run, key, intent, result)
     else:
-        require(receipt == {"request": digest(request), "response": digest(result)}, "receipt mismatch")
+        require(same_record(receipt, _binding(run, key)), "receipt mismatch")
     return result

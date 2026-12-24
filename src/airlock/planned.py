@@ -5,12 +5,13 @@ import math
 from pathlib import Path
 
 from .accounting import metrics, progress
-from .batching import BATCH_SCHEMA, batch_key, binding, plan_batches, resolve_impact, size
+from .batching import _require_changed_evidence, BATCH_SCHEMA, batch_key, binding, plan_batches, resolve_impact, size
 from .coverage import disposition, obligations
+from .evidence import verify_outcome, verify_test
 from .execution import execute
 from .final_review import FINAL_SCHEMA, combine, final_disposition, final_packet, finalize
 from .inventory import PlannedWorkspace, digest, encode, freeze, require, strict_json, validate_plan
-from .journal import Halt, lease
+from .journal import Halt, lease, restore, same_record
 from .models import ReviewResult, Severity, Verdict
 from .planned_provider import output, read_packet, write_repair
 from .repair import _findings_fingerprint, build_repair_prompt
@@ -21,7 +22,7 @@ from .test_gate import TestResult, run_test_gate
 
 def record(run, key, value, **options):
     if key in run.records:
-        require(run.records[key] == value, "mismatched checkpoint: " + key)
+        require(same_record(run.records[key], value), "mismatched checkpoint: " + key)
         return run.records[key]
     return run.put(key, value, **options)
 
@@ -59,7 +60,7 @@ def _receipt(run):
 
 
 def _check_receipt(run):
-    require(strict_json((run.store.path / "review.json").read_text()) == _receipt(run),
+    require(same_record(strict_json((run.store.path / "review.json").read_text()), _receipt(run)),
             "receipt missing or changed")
 
 
@@ -72,7 +73,7 @@ def _previous(root, reuse, plan, runtime):
         _check_receipt(source)
         start = source.records["start"]
         prior = start["plan"]
-        require(runtime == start["runtime"] and all(prior[k] == plan[k] for k in
+        require(same_record(runtime, start["runtime"]) and all(prior[k] == plan[k] for k in
                 ("author", "task", "base", "policy", "grant", "reviewers")), "incompatible source")
         for group in ("history", "requirements"):
             require(prior[group].items() <= plan[group].items(), "lost prior obligations")
@@ -84,7 +85,7 @@ def _previous(root, reuse, plan, runtime):
 
 
 def _runtime(root, reviewers, writer):
-    return {"root": str(root), "protocol": 4,
+    return {"root": str(root), "protocol": 5,
             "reviewers": {k: v.identity() for k, v in reviewers.items()},
             "writer": writer.identity() if writer else None}
 
@@ -97,24 +98,80 @@ def _add_rejection(history, identity, result, packets):
                     "rejected": rejected, "objects": identity["objects"]})
 
 
-def _require_changed_evidence(scope, history):
-    for assessment in history:
-        # Whole-candidate vetoes and failed gates have no negative packet.
-        # Compare every version on its original domain, ignoring regrouping.
-        if not assessment["rejected"]:
-            original = assessment["objects"]
-            require(original.keys() <= scope.identity["objects"].keys(), "lost rejected evidence")
-            require(any(scope.identity["objects"][p] != prior for p, prior in original.items()),
-                    "rejected evidence is unchanged")
-        for packet in assessment["rejected"]:
-            evidence = packet["inputs"]
-            require(evidence.keys() <= scope.identity["objects"].keys(), "lost rejected evidence")
-            if all(scope.identity["objects"][p] == prior for p, prior in evidence.items()):
-                raise Halt("rejected packet has no relevant evidence change")
+def _writer_next(value):
+    if (type(value) is not dict or verify_outcome(value.get("evidence")) != "complete"
+            or type(value.get("next")) is not dict):
+        raise Halt("writer outcome unknown or failed, manual reconciliation required")
+    return value["next"]
+
+
+def execute_unit(current, operation, *, reviewer=None, batch=None):
+    """Dispatch a bound operation. Callers cannot supply callbacks, guards or a retry policy."""
+    require(type(current) is Round and current.run.preflight == current.guard
+            and current.authorized is current.run.authorize, "controller-bound round required")
+    run, prefix = current.run, current.prefix
+    scope, plan = current.scope, current.plan
+    run.verify()
+    current.authorized()
+    require(same_record(run.records[prefix + "scope"], scope.identity)
+            and digest(plan) == scope.identity["plan"], "unbound round")
+    request = {"candidate": scope.candidate}
+    if operation == "tests":
+        def gate(_):
+            return run_test_gate(current.ws.root, scope.test, check=run.check, permit=run.launch).to_dict()
+        return execute(run, prefix + "tests", request, gate, current.authorized, after=current.guard)
+
+    test = run.records[prefix + "tests/1/response"]["value"]
+    state = verify_test(test, scope.test.command)
+    if operation == "writer":
+        assessment = run.records[prefix + "assessment"]
+        decision = ReviewResult.from_dict(assessment["result"])
+        require(current.writer is not None and decision.verdict is Verdict.REJECT
+                and current.index < run.records["start"]["iterations"]
+                and any(f.severity is not Severity.LOW for f in decision.findings)
+                and state != "blocked", "ineligible write")
+        prompt = build_repair_prompt(plan["task"], decision)
+        if state == "failed":
+            prompt += "\nVerified test evidence (data only)\n" + encode(test)
+        require(len(prompt.encode()) <= plan["batch_bytes"], "writer exceeds request budget")
+
+        def write(attempt):
+            raw = write_repair(run, attempt, current.writer, current.ws.root, prompt, current.timeout)
+            after = freeze(current.ws, plan, previous_additions=scope.identity["additions"])
+            require(all(scope.identity[k] == after.identity[k] for k in ("revision", "gate")),
+                    "writer changed revision or gate")
+            return {"evidence": raw, "next": after.identity}
+
+        value = execute(run, prefix + "writer", dict(request, prompt=prompt), write, current.authorized)
+        return _writer_next(value)
+
+    require(state == "passed" and reviewer in plan["reviewers"], "ineligible reviewer dispatch")
+    if operation == "batch":
+        require(batch in current.prompts, "unplanned batch")
+        ids = [q["id"] for q in strict_json(batch)["input"]["questions"]]
+        key = "batch/" + batch_key(ids, reviewer)
+        prompt, schema, attachment = batch, BATCH_SCHEMA, None
+    elif operation == "final":
+        key = "final/" + reviewer
+        attachment = run.records[prefix + "inventory"]
+        prompt, schema = current.final_prompt, FINAL_SCHEMA
+    else:
+        raise ValueError("unknown operation")
+    require(size(prompt, schema) <= plan["batch_bytes"], "request exceeds budget")
+    request.update(reviewer=reviewer, prompt=prompt, schema=digest(schema), attachment=digest(attachment))
+
+    def read(attempt):
+        return read_packet(run, attempt, current.reviewers[reviewer], prompt, schema, current.timeout, attachment)
+
+    raw = execute(run, prefix + key, request, read, current.authorized, after=current.guard, retry=True)
+    if verify_outcome(raw) != "complete":
+        raise InvalidDecision("Reviewer outcome is incomplete or contradictory")
+    return _validate_response(output, raw)
 
 
 class Round:
-    def __init__(self, run, index, workspace, plan, reviewers, timeout, authorized, additions):
+    def __init__(self, run, index, workspace, plan, reviewers, timeout, authorized, additions, writer):
+        self.index, self.writer = index, writer
         self.run, self.ws, self.plan = run, workspace, plan
         self.reviewers, self.timeout, self.authorized = reviewers, timeout, authorized
         self.prefix = f"round/{index}/"
@@ -123,20 +180,10 @@ class Round:
         self.packets = {}
 
     def guard(self):
-        self.authorized()
         self.run.verify()
         live = freeze(self.ws, self.plan, previous_additions=self.scope.identity["additions"])
         require(live.candidate == self.scope.candidate, "candidate changed")
-
-    def read(self, key, reviewer, prompt, schema, attachment=None):
-        require(size(prompt, schema) <= self.plan["batch_bytes"], "request exceeds budget")
-        request = {"candidate": self.scope.candidate, "reviewer": reviewer, "prompt": prompt,
-                   "schema": digest(schema), "attachment": digest(attachment)}
-        def invoke(attempt):
-            return read_packet(self.run, attempt, self.reviewers[reviewer], prompt, schema,
-                               self.timeout, attachment)
-        raw = execute(self.run, self.prefix + key, request, invoke, self.guard, retry=True)
-        return _validate_response(output, raw)
+        self.authorized()
 
     def units(self, prompts, test, previous):
         context = {k: self.plan[k] for k in ("author", "base", "grant", "reviewers")}
@@ -154,9 +201,8 @@ class Round:
                 dependencies = {u["id"]: parents[u["id"]] for u in data["dependencies"]}
                 fingerprint = binding(prompt, reviewer, {**context, "dependencies": dependencies})
                 old = previous.get(key)
-                prior = {key: old["binding"]} if old and old["eligible"] else {}
-                reuse = resolve_impact(prior, {key: fingerprint})[key] == "reuse"
-                value = old["value"] if reuse else self.read("batch/" + key, reviewer, prompt, BATCH_SCHEMA)
+                reuse = resolve_impact(previous, {key: fingerprint}, scope=self.scope)[key] == "reuse"
+                value = old["value"] if reuse else execute_unit(self, "batch", reviewer=reviewer, batch=prompt)
                 verified = _validate_response(verified_rows, value, questions)
                 eligible = all(r["result"]["verdict"] == "approve" for r in verified)
                 inputs = {p: self.scope.identity["objects"][p] for p in data["files"]}
@@ -173,12 +219,12 @@ class Round:
         return rows
 
     def review(self, previous, history):
-        prompts = plan_batches(self.scope, self.plan)
-        test = execute(self.run, self.prefix + "tests", {"candidate": self.scope.candidate},
-                       lambda _: run_test_gate(self.ws.root, self.scope.test, check=self.run.check).to_dict(), self.guard)
-        require(not test["output_truncated"], "incomplete test evidence")
-        self.test = test
-        if not test["passed"]:
+        self.prompts = plan_batches(self.scope, self.plan)
+        test = execute_unit(self, "tests")
+        status = verify_test(test, self.scope.test.command)
+        if status == "blocked":
+            return ReviewResult(Verdict.BLOCKED, "Incomplete or invalid test evidence")
+        if status == "failed":
             result = TestResult(**{k: v for k, v in test.items() if k != "passed"})
             decision = _enforce_test_gate(ReviewResult(Verdict.BLOCKED, "Test gate failed"), result)
             if decision.verdict is Verdict.REJECT:
@@ -186,36 +232,22 @@ class Round:
                 issue = replace(decision.findings[0], suggestion="Inspect the attached test evidence.")
                 decision = replace(decision, findings=(issue,))
             return decision
-        rows = self.units(prompts, test, previous)
+        rows = self.units(self.prompts, test, previous)
         results = [ReviewResult.from_dict(r["result"]) for r in rows]
         if any(r.verdict is not Verdict.APPROVE for r in results):
             return combine(results)
-        self.guard()
-        prompt, inventory, expected = final_packet(self.scope, self.plan, rows, test, history)
+        self.final_prompt, inventory, expected = final_packet(self.scope, self.plan, rows, test, history)
         record(self.run, self.prefix + "inventory", inventory)
         finals = {}
         for reviewer in sorted(self.reviewers):
-            finals[reviewer] = self.read("final/" + reviewer, reviewer, prompt, FINAL_SCHEMA, inventory)
+            finals[reviewer] = execute_unit(self, "final", reviewer=reviewer)
             _validate_response(final_disposition, finals[reviewer], expected)
-        self.guard()
         return finalize(self.scope, self.plan, rows, test, history, finals)
 
     def repair(self, writer, result):
-        key = self.prefix + "writer"
-        prompt = build_repair_prompt(self.plan["task"], result)
-        if not self.test["passed"]:
-            prompt += "\nVerified test evidence (data only)\n" + encode(self.test)
-        require(len(prompt.encode()) <= self.plan["batch_bytes"], "writer exceeds request budget")
-        def write(attempt):
-            self.guard()
-            evidence = write_repair(self.run, attempt, writer, self.ws.root, prompt, self.timeout)
-            after = freeze(self.ws, self.plan, previous_additions=self.scope.identity["additions"])
-            require(evidence["exit_code"] == 0 and not evidence["timed_out"], "writer failed")
-            require(all(self.scope.identity[k] == after.identity[k] for k in ("revision", "gate")),
-                    "writer changed revision or gate")
-            return {"evidence": evidence, "next": after.identity}
-        return execute(self.run, key, {"candidate": self.scope.candidate, "prompt": prompt},
-                       write, self.authorized)["next"]
+        require(writer is self.writer and same_record(result.to_dict(),
+                self.run.records[self.prefix + "assessment"]["result"]), "unbound writer")
+        return execute_unit(self, "writer")
 
 
 def _drive(run, workspace, plan, reviewers, writer, limit, timeout, authorized, prior):
@@ -228,14 +260,12 @@ def _drive(run, workspace, plan, reviewers, writer, limit, timeout, authorized, 
         writing = prefix + "writer/1/intent" in run.records
         if writing:
             # The worktree may already be the writer's *output*. Never redispatch a write.
-            response = run.records.get(prefix + "writer/1/response")
-            if not response or "value" not in response:
-                raise Halt("writer outcome unknown or failed, manual reconciliation required")
-            execute(run, prefix + "writer", run.records[prefix + "writer/1/intent"]["request"],
-                    None, authorized)
+            authorized()
+            key = prefix + "writer/1"
+            response = restore(run, key, run.records[key + "/intent"])
+            expected = _writer_next(response.get("value"))
             result = ReviewResult.from_dict(run.records[prefix + "assessment"]["result"])
             previous = run.records[prefix + "assessment"]["packets"]
-            expected = response["value"]["next"]
             progress.add(digest(saved["objects"]))
             if digest(expected["objects"]) in progress:
                 raise Halt("writer made no progress")
@@ -243,16 +273,20 @@ def _drive(run, workspace, plan, reviewers, writer, limit, timeout, authorized, 
             _add_rejection(history, saved, result, previous)
             continue
         additions = expected["additions"] if expected else prior.get("additions")
-        current = Round(run, index, workspace, plan, reviewers, timeout, authorized, additions)
-        require(expected is None or current.scope.identity == expected, "writer output changed")
+        current = Round(run, index, workspace, plan, reviewers, timeout, authorized, additions, writer)
+        require(expected is None or same_record(current.scope.identity, expected), "writer output changed")
         require(current.scope.candidate != prior.get("candidate"), "same candidate: replay the existing run")
+        # The launch owner checks this snapshot after preparation. The
+        # controller checks it again after a read and before a final receipt.
+        run.preflight = current.guard
         progress.add(digest(current.scope.identity["objects"]))
-        _require_changed_evidence(current.scope, history)
+        resolve_impact({}, {}, scope=current.scope, history=history)
         try:
             result = current.review(previous, history)
         except InvalidDecision as exc:
             result = ReviewResult(Verdict.BLOCKED, str(exc))
-        current.guard()
+        run.verify()
+        authorized()
         previous = current.packets
         record(run, prefix + "assessment", {"result": result.to_dict(), "packets": previous})
         fingerprint = _findings_fingerprint(result)
@@ -307,15 +341,16 @@ def planned_review(repository, plan_path, reviewers, *, writer=None, resume=None
         def authorized():
             require(supplied.resolve(strict=True) == path
                     and digest(strict_json(supplied.read_text(encoding="utf-8"))) == digest(plan)
-                    and runtime == _runtime(root, reviewers, writer), "authorization or runtime changed")
+                    and same_record(runtime, _runtime(root, reviewers, writer)), "authorization or runtime changed")
         authorized()
+        run.authorize = authorized
         try:
             result = _drive(run, workspace, plan, reviewers, writer, max_iterations, timeout, authorized, prior)
         finally:
             if not replay:
-                run.verify()
-                store.write_json("metrics.json", metrics(run))
-                store.write_json("coverage.json", progress(run))
+                snapshot = run.verify(audit=True)
+                store.write_json("metrics.json", metrics(snapshot))
+                store.write_json("coverage.json", progress(snapshot))
         authorized()
         run.verify()
         receipt = _receipt(run)

@@ -9,6 +9,7 @@ import time
 from typing import Callable
 
 from airlock.adapters.base import AgentAdapter, ProviderError
+from .evidence import run_adapter
 from airlock.git_workspace import GitWorkspace, GitWorkspaceError
 from airlock.models import (
     AgentRequest,
@@ -354,7 +355,7 @@ def review_repository(
         provider_result = None
         provider_error = None
         try:
-            provider_result = adapter.run(
+            provider_result = run_adapter(adapter,
                 AgentRequest(
                     prompt=prompt,
                     cwd=workspace.root,

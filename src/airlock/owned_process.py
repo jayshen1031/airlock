@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,7 +41,7 @@ class Owner:
 
 
 @contextmanager
-def owned_process(command, cwd, deadline, *, launch=None, **options):
+def owned_process(command, cwd, deadline, *, launch=None, permit=nullcontext, **options):
     reader, writer = os.pipe()
     with os.fdopen(reader, "rb") as watch, os.fdopen(writer, "wb") as live, tempfile.TemporaryFile() as channel:
         executable, fd = launch or ("", -1)
@@ -52,6 +52,10 @@ def owned_process(command, cwd, deadline, *, launch=None, **options):
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
         owner = Owner(process, live, channel, deadline)
         try:
+            # The isolated owner cannot start the target until this permit.
+            with permit():
+                live.write(b"1")
+                live.flush()
             yield owner
         finally:
             owner.stop()

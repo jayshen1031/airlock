@@ -12,7 +12,7 @@ from airlock.adapters import ClaudeAdapter, CodexAdapter, ProviderError
 from airlock.git_workspace import GitWorkspaceError
 from airlock.capabilities import REGISTRY
 from airlock.inventory import encode, strict_json, validate_plan
-from airlock.journal import Halt, cancel
+from airlock.journal import Halt, cancel, inspect_checkpoint
 from airlock.planned import planned_review
 from airlock.planned_provider import LocalProvider
 from airlock.run_store import RunStoreIntegrityError
@@ -57,6 +57,9 @@ def build_parser() -> argparse.ArgumentParser:
         mode.add_argument("--resume", metavar="RUN")
         mode.add_argument("--reuse", metavar="RUN")
         mode.add_argument("--replay", metavar="RUN")
+    audit = subcommands.add_parser("inspect", help="read verified run status without continuing")
+    audit.add_argument("run")
+    audit.add_argument("--cwd", type=Path, default=Path.cwd())
     stop = subcommands.add_parser("cancel", help="request cancellation of a planned run")
     stop.add_argument("run")
     stop.add_argument("--cwd", type=Path, default=Path.cwd())
@@ -89,6 +92,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "capabilities":
             print(encode([s.describe() for s in REGISTRY.values()]))
+            return 0
+        if args.command == "inspect":
+            print(encode(inspect_checkpoint(args.cwd, args.run)))
             return 0
         if args.command == "cancel":
             cancel(args.cwd, args.run)

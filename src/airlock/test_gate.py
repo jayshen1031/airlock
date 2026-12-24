@@ -9,19 +9,19 @@ import subprocess
 import threading
 import time
 import tomllib
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
 from .owned_process import owned_process
+from .evidence import MAX_CAPTURE_CHARS, verify_test
 
 
 CONFIG_PATH = Path(".airlock/config.toml")
 MAX_CONFIG_BYTES = 65_536
 DEFAULT_TIMEOUT_SECONDS = 300.0
 MAX_TIMEOUT_SECONDS = 3_600.0
-MAX_CAPTURE_CHARS = 20_000
 TERMINATION_GRACE_SECONDS = 1.0
 
 
@@ -48,25 +48,26 @@ class TestResult:
 
     @property
     def passed(self) -> bool:
-        return self.exit_code == 0 and not self.timed_out and self.error is None
+        return self.to_dict()["passed"]
 
     @property
     def infrastructure_failure(self) -> bool:
-        return (self.timed_out or self.error is not None
-                or self.exit_code is None or self.exit_code < 0)
+        return verify_test(self.to_dict(), self.command) == "blocked"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "command": list(self.command),
             "exit_code": self.exit_code,
             "duration_seconds": self.duration_seconds,
-            "passed": self.passed,
+            "passed": self.exit_code == 0,
             "timed_out": self.timed_out,
             "error": self.error,
             "stdout": self.stdout,
             "stderr": self.stderr,
             "output_truncated": self.output_truncated,
         }
+        data["passed"] = verify_test(data, self.command) == "passed"
+        return data
 
 
 def load_test_gate(repository: Path) -> TestGateConfig | None:
@@ -179,7 +180,7 @@ def _stop_process(process: subprocess.Popen[str]) -> None:
         process.wait()
 
 
-def run_test_gate(repository: Path, config: TestGateConfig, *, check=None) -> TestResult:
+def run_test_gate(repository: Path, config: TestGateConfig, *, check=None, permit=nullcontext) -> TestResult:
     started = time.monotonic()
     deadline = started + config.timeout_seconds
     with ExitStack() as stack:
@@ -187,11 +188,11 @@ def run_test_gate(repository: Path, config: TestGateConfig, *, check=None) -> Te
         try:
             if os.name == "posix":
                 owner = stack.enter_context(owned_process(
-                    config.command, repository, deadline, text=True, errors="replace"))
+                    config.command, repository, deadline, permit=permit, text=True, encoding="utf-8", errors="strict"))
                 process = owner.process
             else:
                 process = subprocess.Popen(config.command, cwd=repository, stdout=subprocess.PIPE,
-                                           stderr=subprocess.PIPE, text=True, errors="replace")
+                                           stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="strict")
         except (OSError, ValueError) as exc:
             return TestResult(config.command, None, time.monotonic() - started, "", "", error=str(exc))
         return _capture(config, process, owner, started, deadline, check)

@@ -8,10 +8,11 @@ from typing import Callable
 
 from .batching import plan_batches, resolve_impact
 from .coverage import verify_coverage
-from .execution import execute
+from .planned import execute_unit
+from .evidence import verify_outcome, verify_test
 from .final_review import finalize
 from .inventory import freeze
-from .journal import commit, restore
+from .journal import commit, restore, inspect_checkpoint
 from .provider_errors import classify_provider_error
 
 
@@ -35,12 +36,16 @@ _SPECS = (
     Capability("review.batch.plan", plan_batches, "packets", "pure", ("review.scope.freeze",)),
     Capability("review.impact.resolve", resolve_impact, "actions", "pure", ("review.batch.plan",)),
     Capability("review.failure.classify", classify_provider_error, "kind,reason", "pure"),
+    Capability("review.outcome.verify", verify_outcome, "completion", "pure"),
+    Capability("review.test.verify", verify_test, "test_status", "pure"),
+    Capability("review.checkpoint.inspect", inspect_checkpoint, "audit", "read"),
     Capability("review.checkpoint.commit", commit, "call_receipt", "journal"),
     Capability("review.checkpoint.restore", restore, "response_or_none", "journal",
                ("review.checkpoint.commit",)),
-    Capability("review.unit.execute", execute, "call_evidence", "scoped_callback_and_journal",
-               ("review.failure.classify", "review.checkpoint.restore", "review.checkpoint.commit")),
-    Capability("review.coverage.verify", verify_coverage, "coverage", "pure", ("review.scope.freeze",)),
+    Capability("review.unit.execute", execute_unit, "unit_result", "bound_operation_and_journal",
+               ("review.failure.classify", "review.checkpoint.restore", "review.checkpoint.commit",
+                "review.scope.freeze", "review.batch.plan", "review.test.verify", "review.outcome.verify")),
+    Capability("review.coverage.verify", verify_coverage, "coverage", "pure", ("review.scope.freeze", "review.test.verify")),
     Capability("review.finalize", finalize, "ReviewResult", "pure", ("review.coverage.verify",)),
 )
 REGISTRY = MappingProxyType({spec.name: spec for spec in _SPECS})

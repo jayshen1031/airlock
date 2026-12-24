@@ -4,6 +4,7 @@ from __future__ import annotations
 from .coverage import obligations
 from .inventory import digest, encode, require
 from .schema import REVIEW_SCHEMA
+from .journal import Halt
 
 
 BATCH_SCHEMA = {
@@ -71,9 +72,35 @@ def packet(plan, scope, payload, parents, items):
     })
 
 
-def resolve_impact(previous, bindings):
-    """Invalidate entire joint requests. Never transfer test receipts or overall approvals."""
-    return {k: ("reuse" if previous.get(k) == v else "review") for k, v in bindings.items()}
+def _require_changed_evidence(scope, history):
+    for assessment in history:
+        # Whole-candidate vetoes and failed gates have no negative packet.
+        # Compare every version on its original domain, ignoring regrouping.
+        if not assessment["rejected"]:
+            original = assessment["objects"]
+            require(original.keys() <= scope.identity["objects"].keys(), "lost rejected evidence")
+            require(any(scope.identity["objects"][p] != prior for p, prior in original.items()),
+                    "rejected evidence is unchanged")
+        for packet in assessment["rejected"]:
+            evidence = packet["inputs"]
+            require(evidence.keys() <= scope.identity["objects"].keys(), "lost rejected evidence")
+            if all(scope.identity["objects"][p] == prior for p, prior in evidence.items()):
+                raise Halt("rejected packet has no relevant evidence change")
+
+
+def resolve_impact(previous, bindings, *, scope=None, history=()):
+    """The controller supplies receipts. Simple comparisons grant no execution authority."""
+    if history:
+        require(scope is not None, "missing history scope")
+        _require_changed_evidence(scope, history)
+    def eligible(key, fingerprint):
+        prior = previous.get(key)
+        if isinstance(prior, dict):
+            return (prior.get("eligible") is True and prior.get("binding") == fingerprint
+                    and bool(prior.get("value", {}).get("rows"))
+                    and all(row["result"]["verdict"] == "approve" for row in prior["value"]["rows"]))
+        return scope is None and prior is not None and prior == fingerprint
+    return {k: ("reuse" if eligible(k, v) else "review") for k, v in bindings.items()}
 
 
 def batch_key(ids, reviewer):

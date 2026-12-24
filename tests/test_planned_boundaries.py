@@ -88,8 +88,9 @@ def test_test_failure_evidence_and_truncation(case):
     assert review(writer=writer, max_iterations=1)[0].verdict == Verdict.REJECT
     assert "test failed unexpectedly" in writer.prompt and not reviewer.calls
     config.write_text(original.replace("print(42)", "print('x'*50000);exit(1)"))
-    with pytest.raises(ValueError, match="incomplete test"):
-        review(writer=writer)
+    verdict, store = review(writer=writer)
+    assert verdict.verdict is Verdict.BLOCKED
+    assert json.loads((store.path / "review.json").read_text())["result"]["verdict"] == "blocked"
     assert writer.calls == ["writer"]
 
 

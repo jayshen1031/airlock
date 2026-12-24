@@ -1,4 +1,4 @@
-"""Reconcile all four #40 reports against an actual synthetic pytest JUnit run."""
+"""Reconcile all five #40 reports against an actual synthetic pytest JUnit run."""
 from __future__ import annotations
 
 import sys
@@ -54,6 +54,16 @@ REPORTS = {
         ("W", "unknown_metrics"),
         ("DWA", "real_cli"),
     ]),
+    "4151577": ("test_convergence", [
+        ("DWA", "verified_operation"),
+        ("DW", "launch_authority"),
+        ("DA", "specific_diagnostic"),
+        ("DA", "dirty_index"),
+        ("W", "typed_restore"),
+        ("DWA", "capture_encoding"),
+        ("A", "stream_bound"),
+        ("DWA", "cancel_inspection"),
+    ]),
 }
 
 
@@ -62,6 +72,7 @@ REPORTS = {
 EXPECTED = {
     "52d6cc2": (1, 5, 2, 1, 2, 1, 1, 1, 1, 1),
     "da9c088": (1, 6, 1, 9, 2, 1, 2, 1, 1, 5),
+    "4151577": (3, 2, 2, 2, 2, 4, 2, 1),
     "50419ac": (14, 4, 2, 2, 2, 1, 4, 4),
     "11122f5": (6, 7, 1, 2, 1, 1, 4, 2, 1),
 }
@@ -71,6 +82,11 @@ def check(path):
     cases = ElementTree.parse(path).findall(".//testcase")
     counts = Counter()
     failed = []
+    for key in ("test_entry_owners", "test_unregistered_effects"):
+        matches = [c for c in cases if c.get("classname", "").split(".")[-1] == "test_dispatch_contract"
+                   and c.get("name") == key]
+        if len(matches) != 1 or any(c.tag in {"failure", "skipped", "error"} for c in matches[0]):
+            failed.append(key)
     for commit, (module, checks) in REPORTS.items():
         for number, (axes, key) in enumerate(checks, start=1):
             matches = [case for case in cases if case.get("classname", "").split(".")[-1] == module
@@ -85,7 +101,7 @@ def check(path):
                 counts.update(axes)
             print(label, axes, key, len(matches), "pass" if valid else "incomplete")
     total = sum(len(checks) for _, checks in REPORTS.values())
-    if failed or total != 37:
+    if failed or total != 45:
         raise SystemExit(f"Incomplete matrix ({total} rows): {failed}")
     print(f"{total} findings reconciled. Dispatch {counts['D']}, writes {counts['W']}, approval {counts['A']}.")
 

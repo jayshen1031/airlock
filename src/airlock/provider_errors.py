@@ -21,8 +21,8 @@ _DENIALS = (
     ("canceled", r"cancel(?:l)?ed"),
 )
 _HTTP = re.compile(
-    r"(?:http(?:/\d(?:\.\d)?)?|(?:response )?status(?: code)?)\s*[:=]?\s*"
-    r"(\d{3})(?:\s*:?\s+([a-z ]+))?", re.I,
+    r"(?:http(?:/[0-9](?:\.[0-9])?)?|(?:response )?status(?: code)?)(?:[ \t]+|[ \t]*[:=][ \t]*)"
+    r"([0-9]{3})(?:[ \t]*:?[ \t]+([a-z ]+))?", re.I | re.ASCII,
 )
 _REASONS = {429: "too many requests", 502: "bad gateway", 503: "service unavailable"}
 _CONNECTION = re.compile(
@@ -36,7 +36,8 @@ def _signal(text):
     """Consume the entire diagnostic. An unexplained suffix vetoes retries."""
     diagnostic = text.removeprefix("ERROR:").strip()
     if _CONNECTION.fullmatch(diagnostic):
-        return "connection_interrupted"
+        # Never discard a conflicting cause to obtain a shared retry label.
+        return "transport/" + diagnostic.lower()
     match = _HTTP.fullmatch(diagnostic)
     if match:
         status = int(match[1])
@@ -137,4 +138,5 @@ def classify_provider_error(error: BaseException) -> tuple[ProviderErrorKind, st
     signal = signals.pop()
     if kind is not None and kind != ("http" if signal.startswith("http_") else "transport"):
         return unknown
-    return ProviderErrorKind.TRANSIENT, signal
+    reason = "connection_interrupted" if signal.startswith("transport/") else signal
+    return ProviderErrorKind.TRANSIENT, reason

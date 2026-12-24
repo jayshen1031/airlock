@@ -228,8 +228,10 @@ def freeze(workspace, plan, *, previous_additions=None):
             mode, kind, oid = meta.decode().split()
             entries[raw.decode()] = (mode, kind, oid)
     require(not any(p.startswith(".airlock/runs/") for p in entries), "baseline contains run artifacts")
+    require(all(index[p][0] in ("100644", "100755") for p in paths & index.keys()),
+            "unsupported index object")
     blobs = _blobs(root, {entries[p][2] for p in paths & entries.keys() if entries[p][1] == "blob"}
-                   | {index[p][1] for p in (paths & index.keys()) - dirty})
+                   | {index[p][1] for p in paths & index.keys()})
     evidence, additions = {}, {}
     for path in sorted(paths):
         before = None
@@ -241,11 +243,15 @@ def freeze(workspace, plan, *, previous_additions=None):
         if path not in index and after is not None:
             require(before is None and path in untracked,
                     "non-inventoried copy or recreated baseline deletion: " + path)
-        if path in index and path not in dirty:
+        if path in index:
             mode, oid = index[path]
-            require(after and after["mode"] == mode
-                    and after["text"].encode() == blobs[oid],
-                    "index and worktree disagree: " + path)
+            require(b"\0" not in blobs[oid], "binary index evidence: " + path)
+            try:
+                indexed = {"mode": mode, "text": blobs[oid].decode()}
+            except UnicodeDecodeError as exc:
+                raise ValueError("unsupported index encoding: " + path) from exc
+            if path not in dirty:
+                require(indexed == after, "index and worktree disagree: " + path)
         if before is None:
             if after is None:
                 require(previous_additions and path in previous_additions, "missing evidence: " + path)
@@ -255,6 +261,8 @@ def freeze(workspace, plan, *, previous_additions=None):
             additions[path] = digest(after)
         require(all("\0" not in v["text"] for v in (before, after) if v), "binary evidence: " + path)
         evidence[path] = {"before": before, "after": after}
+        if path in index and indexed != before and indexed != after:
+            evidence[path]["index"] = indexed
     config = _regular(root, CONFIG_PATH.as_posix())
     gate = load_test_gate(root)
     require(gate is not None, "planned review requires a configured test gate")
@@ -268,5 +276,5 @@ def freeze(workspace, plan, *, previous_additions=None):
                 # Provenance binds audit and cache receipts. Veto and progress
                 # comparisons use only the present state, including absence.
                 "additions": additions, "evidence": digest(evidence),
-                "objects": {p: digest(v["after"]) for p, v in evidence.items()}}
+                "objects": {p: digest([v["after"], v.get("index")]) for p, v in evidence.items()}}
     return Scope(identity, evidence, order, units, gate)
