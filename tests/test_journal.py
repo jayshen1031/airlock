@@ -11,7 +11,7 @@ from airlock.journal import Halt, cancel, lease, restore
 from airlock.models import AgentRequest
 from airlock.provider_errors import classify_provider_error
 from airlock.run_store import RunStore
-from test_inventory import example
+from test_inventory import example, git
 
 
 def test_journal_handoff_and_response_gap(tmp_path):
@@ -45,6 +45,7 @@ def test_journal_handoff_and_response_gap(tmp_path):
 
 
 def test_attempt_budget_survives_restart_and_cancel(tmp_path):
+    git(tmp_path, "init", "-q")
     store = RunStore(tmp_path)
     calls = []
     def failed(key):

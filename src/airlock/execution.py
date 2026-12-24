@@ -72,7 +72,10 @@ def run_child(run, attempt, request, command):
                 except subprocess.TimeoutExpired:
                     data = None
         finally:
-            if child.poll() is None:
+            # Do not reap the session leader before signaling. While our own child
+            # is unreaped its PID cannot be recycled, even if a launcher exited
+            # and only a descendant is keeping the output pipe open.
+            if child.returncode is None:
                 try:
                     os.killpg(child.pid, signal.SIGKILL)
                 except ProcessLookupError:

@@ -1,7 +1,6 @@
 """Single-host, fenced runs. A completed record and its payload commit together."""
 from __future__ import annotations
 
-import fcntl
 import os
 import sqlite3
 import stat
@@ -10,7 +9,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from .inventory import digest, encode, require, strict_json
+from .inventory import PlannedWorkspace, digest, encode, require, strict_json
 from .run_store import RunStore
 
 
@@ -39,7 +38,8 @@ def _db(store, *, create=False, readonly=False):
 
 def cancel(repository, run_id):
     """Only the owner may stop the child it launched. Never signal a stored PID."""
-    store = RunStore(Path(repository).resolve(), resume=run_id)
+    root = PlannedWorkspace(Path(repository)).root
+    store = RunStore(root, resume=run_id)
     conn, _ = _db(store)
     try:
         with conn:
@@ -108,8 +108,12 @@ class Journal:
 @contextmanager
 def lease(store, *, create=False, readonly=False):
     """Kernel-held lock expires on process death, not on a wall-clock timeout."""
-    flags = (os.O_RDONLY if readonly else os.O_RDWR) | os.O_NOFOLLOW\
-        | (os.O_CREAT | os.O_EXCL if create else 0)
+    try:
+        import fcntl
+    except ImportError as exc:
+        raise Halt("planned runs require local POSIX locking") from exc
+    flags = ((os.O_RDONLY if readonly else os.O_RDWR) | os.O_NOFOLLOW
+             | (os.O_CREAT | os.O_EXCL if create else 0))
     fd = os.open("owner.lock", flags, 0o600, dir_fd=store._run_fd)
     conn = None
     try:

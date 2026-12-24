@@ -1,7 +1,7 @@
 """Only a complete set of fresh, independent whole-candidate verdicts can approve."""
 from __future__ import annotations
 
-from .coverage import verify_coverage
+from .coverage import disposition, verify_coverage
 from .inventory import digest, encode, require
 from .models import ReviewResult, Verdict
 from .schema import REVIEW_SCHEMA
@@ -55,5 +55,5 @@ def finalize(scope, plan, receipts, test, history, finals):
         value = finals[name]
         require(set(value) == set(FINAL_SCHEMA["required"])
                 and all(value[k] == v for k, v in binding.items()), "wrong final review scope")
-        results.append(ReviewResult.from_dict(value["result"]))
+        results.append(disposition(value["result"]))
     return combine(results)

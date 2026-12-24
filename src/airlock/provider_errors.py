@@ -1,6 +1,7 @@
 """Only explicit provider failures can authorize a bounded transport retry."""
 from __future__ import annotations
 
+import json
 import re
 from enum import Enum
 
@@ -50,19 +51,41 @@ def classify_provider_error(error: BaseException) -> tuple[ProviderErrorKind, st
     kind = evidence.get("category")
     if kind is not None and kind not in ("transport", "http"):
         return permanent, kind if kind in dict(_DENIALS) else "unclassified"
+    # Contradictory diagnostics can veto a retry but never authorize one.
     for label, pattern in _DENIALS:
-        if re.search(pattern, detail, re.I):
+        if re.search(pattern, detail, re.I) or (diagnostics and label != "invalid_output"
+                                              and re.search(pattern, stderr, re.I)):
             return permanent, label
     if evidence.get("outcome_unknown") is True:
         return permanent, "outcome_unknown"
-    if len(set(diagnostics)) > 1:
-        return permanent, "unclassified"
     status = evidence.get("http_status")
+    output = evidence.get("output")
+    if output:
+        # A CLI may emit a decision before returning nonzero. Only an explicit
+        # service error envelope supplies diagnostic status, never a new sample.
+        try:
+            envelope = json.loads(output)
+        except (TypeError, ValueError):
+            envelope = None
+        if (isinstance(envelope, dict) and envelope.get("type") == "result"
+                and envelope.get("is_error") is True and envelope.get("terminal_reason") == "api_error"):
+            code = envelope.get("api_error_status")
+            if code == 401:
+                return permanent, "authentication"
+            if code == 403:
+                return permanent, "permission"
+        return permanent, "unclassified"
+    if len(stderr.strip().splitlines()) > 1 or evidence.get("exit_code") == 0:
+        return permanent, "unclassified"
+    if len({m[1] for m in _STATUS.finditer(detail)}) > 1:
+        return permanent, "unclassified"
     match = _STATUS.match(detail)
     if status is None and match:
         status = int(match[1])
     if status is not None:
         if type(status) is not int or match and int(match[1]) != status:
+            return permanent, "unclassified"
+        if status in (429, 502, 503) and stderr.strip() and not match:
             return permanent, "unclassified"
         if status in (429, 502, 503):
             return ProviderErrorKind.TRANSIENT, f"http_{status}"

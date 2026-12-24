@@ -41,7 +41,7 @@ def test_reconcile_exact_sets(tmp_path, fault):
     scope = freeze(PlannedWorkspace(tmp_path), plan)
     test = dict(command=list(scope.test.command), passed=True, exit_code=0, timed_out=False, error=None)
     rows = [dict(candidate=scope.candidate, reviewer=r, unit=u["id"], covered=obligations(u),
-                 test=digest(test), result=dict(verdict="approve", summary="ok", findings=[]))
+                 test=digest(test), result=dict(verdict="approve", summary="ok", findings=[], reasonable=[]))
             for r in plan["reviewers"] for u in plan["units"]]
     assert len(verify_coverage(scope, plan, rows, test)["required"]) == 6
     if fault == "missing":

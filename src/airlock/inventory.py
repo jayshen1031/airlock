@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import stat
 import subprocess
@@ -128,7 +129,7 @@ def ordered(units):
     return tuple(result)
 
 
-def freeze(workspace, plan):
+def freeze(workspace, plan, *, previous_additions=None):
     units = {u["id"]: u for u in validate_plan(plan)}
     order = ordered(units)
     root = workspace.root
@@ -145,7 +146,10 @@ def freeze(workspace, plan):
     untracked = set(workspace._git_paths(root, "ls-files", "-z", "--others", "--exclude-standard"))
     staged = set(workspace._git_paths(root, "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD"))
     dirty = set(workspace._git_paths(root, "diff", "--no-renames", "--name-only", "-z"))
-    require(not staged & dirty, "partially staged files must be reconciled")
+    deleted = workspace._git_paths(root, "diff", "--cached", "--no-renames", "--diff-filter=D",
+                                   "--name-only", "-z", "HEAD", "--")
+    require(not staged & dirty and not any(os.path.lexists(root / p) for p in deleted),
+            "partially staged files must be reconciled")
     changed = tracked | untracked
     require(changed <= paths, "missing changes: " + repr(sorted(changed - paths)))
     require(not _git(root, "ls-files", "-z", "--", ".airlock/runs"), "tracked run artifacts")
@@ -156,7 +160,7 @@ def freeze(workspace, plan):
             mode, kind, oid = meta.decode().split()
             entries[raw.decode()] = (mode, kind, oid)
     require(not any(p.startswith(".airlock/runs/") for p in entries), "baseline contains run artifacts")
-    evidence = {}
+    evidence, additions = {}, {}
     for path in sorted(paths):
         before = None
         if path in entries:
@@ -164,7 +168,13 @@ def freeze(workspace, plan):
             require(kind == "blob" and mode in {"100644", "100755"}, "unsupported base object")
             before = {"mode": mode, "text": _git(root, "cat-file", "blob", oid).decode()}
         after = _regular(root, path)
-        require(before or after, "missing evidence: " + path)
+        if before is None:
+            if after is None:
+                require(previous_additions and path in previous_additions, "missing evidence: " + path)
+                additions[path] = previous_additions[path]
+                evidence[path] = {"before": None, "after": None, "removed_addition": additions[path]}
+                continue
+            additions[path] = digest(after)
         require(all("\0" not in v["text"] for v in (before, after) if v), "binary evidence: " + path)
         evidence[path] = {"before": before, "after": after}
     config = _regular(root, CONFIG_PATH.as_posix())
@@ -174,5 +184,5 @@ def freeze(workspace, plan):
     require(start == end, "candidate changed while freezing")
     identity = {"root": str(root), "base": base, "revision": start[0], "workspace": start[1],
                 "plan": digest(plan), "gate": digest(config), "changes": sorted(changed),
-                "objects": {p: digest(v) for p, v in evidence.items()}}
+                "additions": additions, "objects": {p: digest(v) for p, v in evidence.items()}}
     return Scope(identity, evidence, order, units, gate)

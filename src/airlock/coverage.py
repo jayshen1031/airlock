@@ -10,6 +10,11 @@ def obligations(unit):
                   for item in unit[key])
 
 
+def disposition(value):
+    require(type(value) is dict and "reasonable" in value, "incomplete planned result schema")
+    return ReviewResult.from_dict(value)
+
+
 def verify_coverage(scope, plan, receipts, test):
     require(digest(plan) == scope.identity["plan"], "plan drift")
     required = {(r, u["id"]): obligations(u) for r in plan["reviewers"] for u in plan["units"]}
@@ -20,7 +25,7 @@ def verify_coverage(scope, plan, receipts, test):
         require(pair in required and pair not in seen, "duplicate or extra disposition")
         require(row["candidate"] == scope.candidate and row["test"] == digest(test)
                 and row["covered"] == required[pair], "stale or incomplete unit evidence")
-        result = ReviewResult.from_dict(row["result"])
+        result = disposition(row["result"])
         require(result.verdict is Verdict.APPROVE, "unresolved unit")
         seen[pair] = row
     require(seen.keys() == required.keys(), "missing reviewer or unit")

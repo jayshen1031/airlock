@@ -77,7 +77,9 @@ writes. Legacy runs stay readable as historical artifacts and cannot resume.
 * Reuse starts a new run against a revised candidate. It rechecks previously
   successful unit inputs, dependencies and test evidence, carries prior
   findings, and requires fresh tests and independent whole-candidate finals.
-  Keep the source run available. Any unresolved issue prevents approval.
+  A rejected packet is held until at least one of its original sources or
+  dependencies changes. A removed addition retains the digest of its last
+  inventoried version. Keep the source run available. Any unresolved issue prevents approval.
 * Replay is local and requires an existing complete receipt. It checks the
   current worktree and authorization against the journal without launching
   tests, providers or writes. Reject stale results. A replay grants no new
@@ -100,7 +102,7 @@ before accepting a receipt. Require the planned path in any project that
 mandates it. A legacy report cannot satisfy this gate. Exit codes remain
 0 for approve, 1 for reject, 2 for blocked and 3 for an execution error.
 
-This is a single-host protocol on a trusted local filesystem. The journal
+Planned runs require a trusted, single-host POSIX filesystem with file locks. The journal
 detects inconsistent records. It provides no external attestation against
 an administrator replacing all local evidence. Temporary packet directories,
 provider read-only flags and workspace checks still depend on provider

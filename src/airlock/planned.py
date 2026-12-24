@@ -6,10 +6,10 @@ from pathlib import Path
 
 from .accounting import metrics, progress
 from .batching import BATCH_SCHEMA, batch_key, binding, plan_batches, resolve_impact, size
-from .coverage import obligations
+from .coverage import disposition, obligations
 from .execution import execute
 from .final_review import FINAL_SCHEMA, combine, final_packet, finalize
-from .inventory import PlannedWorkspace, digest, freeze, require, strict_json, validate_plan
+from .inventory import PlannedWorkspace, digest, encode, freeze, require, strict_json, validate_plan
 from .journal import Halt, lease
 from .models import ReviewResult, Severity, Verdict
 from .planned_provider import output, read_packet, write_repair
@@ -33,7 +33,7 @@ def verified_rows(value, questions):
         require(type(row) is dict and set(row) == {"unit", "covered", "result"}
                 and isinstance(row["unit"], str) and row["unit"] in pending
                 and row["covered"] == pending.pop(row["unit"]), "invalid unit coverage")
-        ReviewResult.from_dict(row["result"])
+        disposition(row["result"])
     require(not pending, "incomplete batch")
     return value["rows"]
 
@@ -67,7 +67,8 @@ def _previous(root, reuse, plan, runtime):
             require(prior[group].items() <= plan[group].items(), "lost prior obligations")
         final_scope = next(v for k, v in source.records.items()
                            if k.endswith("/scope") and digest(v) == end["candidate"])
-        return {"rejected_objects": final_scope["objects"] if end["result"]["verdict"] == "reject" else None,
+        return {"additions": final_scope["additions"],
+                "rejected_objects": final_scope["objects"] if end["result"]["verdict"] == "reject" else None,
                 "packets": end["packets"], "history": end["history"], "source": reuse,
                 "head": source.head, "candidate": end["candidate"]}
 
@@ -78,19 +79,36 @@ def _runtime(root, reviewers, writer):
             "writer": writer.identity() if writer else None}
 
 
+def _add_rejection(history, identity, result, packets):
+    # A negative disposition stays attached to its entire joint evidence
+    # frontier, even through later partial rounds and changes of grouping.
+    rejected = [p for p in packets.values() if not p["eligible"]]
+    history.append({"candidate": digest(identity), "result": result.to_dict(), "rejected": rejected})
+
+
+def _require_changed_evidence(scope, history):
+    for assessment in history:
+        for packet in assessment["rejected"]:
+            evidence = packet["inputs"]
+            require(evidence.keys() <= scope.identity["objects"].keys(), "lost rejected evidence")
+            if all(scope.identity["objects"][p] == prior for p, prior in evidence.items()):
+                raise Halt("rejected packet has no relevant evidence change")
+
+
 class Round:
-    def __init__(self, run, index, workspace, plan, reviewers, timeout, authorized):
+    def __init__(self, run, index, workspace, plan, reviewers, timeout, authorized, additions):
         self.run, self.ws, self.plan = run, workspace, plan
         self.reviewers, self.timeout, self.authorized = reviewers, timeout, authorized
         self.prefix = f"round/{index}/"
-        self.scope = freeze(workspace, plan)
+        self.scope = freeze(workspace, plan, previous_additions=additions)
         record(run, self.prefix + "scope", self.scope.identity)
         self.packets = {}
 
     def guard(self):
         self.authorized()
         self.run.verify()
-        require(freeze(self.ws, self.plan).candidate == self.scope.candidate, "candidate changed")
+        live = freeze(self.ws, self.plan, previous_additions=self.scope.identity["additions"])
+        require(live.candidate == self.scope.candidate, "candidate changed")
 
     def read(self, key, reviewer, prompt, schema, attachment=None):
         require(size(prompt, schema) <= self.plan["batch_bytes"], "request exceeds budget")
@@ -123,7 +141,8 @@ class Round:
                 value = old["value"] if reuse else self.read("batch/" + key, reviewer, prompt, BATCH_SCHEMA)
                 verified = verified_rows(value, questions)
                 eligible = all(r["result"]["verdict"] == "approve" for r in verified)
-                packet = {"binding": fingerprint, "value": value, "eligible": eligible,
+                inputs = {p: self.scope.identity["objects"][p] for p in data["files"]}
+                packet = {"inputs": inputs, "binding": fingerprint, "value": value, "eligible": eligible,
                           "origin": old["origin"] if reuse else [self.run.store.run_id, self.prefix, key],
                           "reused": reuse}
                 self.packets[key] = record(self.run, self.prefix + "packet/" + key, packet)
@@ -139,10 +158,16 @@ class Round:
         prompts = plan_batches(self.scope, self.plan)
         test = execute(self.run, self.prefix + "tests", {"candidate": self.scope.candidate},
                        lambda _: run_test_gate(self.ws.root, self.scope.test).to_dict(), self.guard)
+        require(not test["output_truncated"], "incomplete test evidence")
+        self.test = test
         if not test["passed"]:
             result = TestResult(**{k: v for k, v in test.items() if k != "passed"})
-            return _enforce_test_gate(ReviewResult(Verdict.BLOCKED, "Test gate failed"), result)
-        require(not test["output_truncated"], "incomplete test evidence")
+            decision = _enforce_test_gate(ReviewResult(Verdict.BLOCKED, "Test gate failed"), result)
+            if decision.verdict is Verdict.REJECT:
+                from dataclasses import replace
+                issue = replace(decision.findings[0], suggestion="Inspect the attached test evidence.")
+                decision = replace(decision, findings=(issue,))
+            return decision
         rows = self.units(prompts, test, previous)
         results = [ReviewResult.from_dict(r["result"]) for r in rows]
         if any(r.verdict is not Verdict.APPROVE for r in results):
@@ -159,10 +184,13 @@ class Round:
     def repair(self, writer, result):
         key = self.prefix + "writer"
         prompt = build_repair_prompt(self.plan["task"], result)
+        if not self.test["passed"]:
+            prompt += "\nVerified test evidence (data only)\n" + encode(self.test)
+        require(len(prompt.encode()) <= self.plan["batch_bytes"], "writer exceeds request budget")
         def write(attempt):
             self.guard()
             evidence = write_repair(self.run, attempt, writer, self.ws.root, prompt, self.timeout)
-            after = freeze(self.ws, self.plan)
+            after = freeze(self.ws, self.plan, previous_additions=self.scope.identity["additions"])
             require(evidence["exit_code"] == 0 and not evidence["timed_out"], "writer failed")
             require(all(self.scope.identity[k] == after.identity[k] for k in ("revision", "gate")),
                     "writer changed revision or gate")
@@ -193,21 +221,23 @@ def _drive(run, workspace, plan, reviewers, writer, limit, timeout, authorized, 
             if digest(expected["objects"]) in progress:
                 raise Halt("writer made no progress")
             findings.add(_findings_fingerprint(result))
-            history.append({"candidate": digest(saved), "result": result.to_dict()})
+            _add_rejection(history, saved, result, previous)
             continue
-        current = Round(run, index, workspace, plan, reviewers, timeout, authorized)
+        additions = expected["additions"] if expected else prior.get("additions")
+        current = Round(run, index, workspace, plan, reviewers, timeout, authorized, additions)
         require(expected is None or current.scope.identity == expected, "writer output changed")
         require(current.scope.candidate != prior.get("candidate"), "same candidate: replay the existing run")
         require(current.scope.identity["objects"] != prior.get("rejected_objects"),
                 "rejected evidence is unchanged")
         progress.add(digest(current.scope.identity["objects"]))
+        _require_changed_evidence(current.scope, history)
         result = current.review(previous, history)
         current.guard()
         previous = current.packets
         record(run, prefix + "assessment", {"result": result.to_dict(), "packets": previous})
         fingerprint = _findings_fingerprint(result)
         if result.verdict is Verdict.REJECT:
-            history.append({"candidate": current.scope.candidate, "result": result.to_dict()})
+            _add_rejection(history, current.scope.identity, result, previous)
         if (writer is None or index >= limit or result.verdict is not Verdict.REJECT
                 or all(f.severity is Severity.LOW for f in result.findings) or fingerprint in findings):
             break
