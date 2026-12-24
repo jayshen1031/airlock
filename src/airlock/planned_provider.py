@@ -20,6 +20,7 @@ class LocalProvider:
         require(name in ("claude", "codex"), "unsupported provider")
         self.adapter = {"claude": ClaudeAdapter, "codex": CodexAdapter}[name]()
         self.name = name
+        self._binary = None
         if model is not None:
             require(re.fullmatch(r"[a-zA-Z0-9][\w./:-]*", model), "invalid model")
         self.model = model
@@ -27,8 +28,14 @@ class LocalProvider:
     def identity(self):
         binary = shutil.which(self.adapter.executable)
         require(binary, "provider unavailable")
-        return {"provider": self.name, "model": self.model, "path": str(Path(binary).resolve()),
-                "sha256": hashlib.sha256(Path(binary).read_bytes()).hexdigest()}
+        path = Path(binary).resolve()
+        stat = path.stat()
+        current = (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        if self._binary != current:
+            with path.open("rb") as stream:
+                self._sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            self._binary = current
+        return {"provider": self.name, "model": self.model, "path": str(path), "sha256": self._sha}
 
     def invoke(self, run, key, request):
         command = self.adapter.command(request)

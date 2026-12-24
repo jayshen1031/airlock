@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
+from .accounting import metrics, progress
 from .batching import BATCH_SCHEMA, batch_key, binding, plan_batches, resolve_impact, size
 from .coverage import obligations
 from .execution import execute
@@ -37,19 +38,37 @@ def verified_rows(value, questions):
     return value["rows"]
 
 
+def _receipt(run):
+    end = run.records["end"]
+    return {"run": run.store.run_id, "journal": run.head, "candidate": end["candidate"],
+            "binding": digest(run.records["start"]), "result": end["result"],
+            "inventories": {k: digest(v) for k, v in run.records.items() if k.endswith("/inventory")},
+            "finals": {k: digest(v) for k, v in run.records.items()
+                       if "/final/" in k and k.endswith("/commit")}}
+
+
+def _check_receipt(run):
+    require(strict_json((run.store.path / "review.json").read_text()) == _receipt(run),
+            "receipt missing or changed")
+
+
 def _previous(root, reuse, plan, runtime):
     if not reuse:
         return {"packets": {}, "history": []}
     with lease(RunStore(root, resume=reuse), readonly=True) as source:
         end = source.records.get("end")
         require(end and end["result"]["verdict"] in {"approve", "reject"}, "ineligible prior run")
+        _check_receipt(source)
         start = source.records["start"]
         prior = start["plan"]
         require(runtime == start["runtime"] and all(prior[k] == plan[k] for k in
                 ("author", "task", "base", "policy", "grant", "reviewers")), "incompatible source")
         for group in ("history", "requirements"):
             require(prior[group].items() <= plan[group].items(), "lost prior obligations")
-        return {"packets": end["packets"], "history": end["history"], "source": reuse,
+        final_scope = next(v for k, v in source.records.items()
+                           if k.endswith("/scope") and digest(v) == end["candidate"])
+        return {"rejected_objects": final_scope["objects"] if end["result"]["verdict"] == "reject" else None,
+                "packets": end["packets"], "history": end["history"], "source": reuse,
                 "head": source.head, "candidate": end["candidate"]}
 
 
@@ -179,6 +198,8 @@ def _drive(run, workspace, plan, reviewers, writer, limit, timeout, authorized, 
         current = Round(run, index, workspace, plan, reviewers, timeout, authorized)
         require(expected is None or current.scope.identity == expected, "writer output changed")
         require(current.scope.candidate != prior.get("candidate"), "same candidate: replay the existing run")
+        require(current.scope.identity["objects"] != prior.get("rejected_objects"),
+                "rejected evidence is unchanged")
         progress.add(digest(current.scope.identity["objects"]))
         result = current.review(previous, history)
         current.guard()
@@ -204,7 +225,7 @@ def _drive(run, workspace, plan, reviewers, writer, limit, timeout, authorized, 
 
 
 def planned_review(repository, plan_path, reviewers, *, writer=None, resume=None, reuse=None,
-                   replay=None, max_iterations=3, timeout=600):
+                   replay=None, max_iterations=3, timeout=600, on_open=None):
     workspace = PlannedWorkspace(Path(repository))
     root = workspace.root
     path = Path(plan_path).resolve(strict=True)
@@ -212,6 +233,7 @@ def planned_review(repository, plan_path, reviewers, *, writer=None, resume=None
     plan = strict_json(path.read_text(encoding="utf-8"))
     validate_plan(plan)
     require(1 <= max_iterations <= 10 and math.isfinite(timeout) and timeout > 0, "invalid limits")
+    require(all(v is None or v for v in (resume, reuse, replay)), "empty run identity")
     require(sum(v is not None for v in (resume, reuse, replay)) <= 1, "conflicting recovery modes")
     runtime = _runtime(root, reviewers, writer)
     require({k: (v["provider"], v["model"]) for k, v in runtime["reviewers"].items()}
@@ -219,7 +241,13 @@ def planned_review(repository, plan_path, reviewers, *, writer=None, resume=None
     require(not writer or runtime["writer"]["provider"] == plan["author"], "wrong author")
     store = RunStore(root, resume=replay or resume)
     with lease(store, create=not (resume or replay), readonly=bool(replay)) as run:
+        if on_open:
+            on_open(store.run_id)
         existing = run.records.get("start")
+        require(not (resume or replay) or existing is not None, "no resumable manifest")
+        require(not replay or "end" in run.records, "no completed receipt")
+        if existing and "end" in run.records and (store.path / "review.json").exists():
+            _check_receipt(run)
         source = existing["reuse"] if existing else reuse
         record(run, "start", {"plan": plan, "runtime": runtime, "timeout": timeout,
                               "iterations": max_iterations, "reuse": source})
@@ -228,8 +256,20 @@ def planned_review(repository, plan_path, reviewers, *, writer=None, resume=None
             require(strict_json(path.read_text(encoding="utf-8")) == plan
                     and runtime == _runtime(root, reviewers, writer), "authorization or runtime changed")
         authorized()
-        result = _drive(run, workspace, plan, reviewers, writer, max_iterations, timeout, authorized, prior)
-        if not replay:
-            store.write_json("review.json", run.records["end"])
-            store.write_text("review.md", render_review_markdown(plan["task"], result, round_number=sum(k.endswith("/assessment") for k in run.records)))
+        try:
+            result = _drive(run, workspace, plan, reviewers, writer, max_iterations, timeout, authorized, prior)
+        finally:
+            if not replay:
+                run.verify()
+                store.write_json("metrics.json", metrics(run))
+                store.write_json("coverage.json", progress(run))
+        authorized()
+        run.verify()
+        receipt = _receipt(run)
+        if replay:
+            _check_receipt(run)
+        else:
+            store.write_json("review.json", receipt)
+            rounds = sum(k.endswith("/assessment") for k in run.records)
+            store.write_text("review.md", render_review_markdown(plan["task"], result, round_number=rounds))
         return result, store

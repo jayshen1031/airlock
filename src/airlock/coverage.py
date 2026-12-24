@@ -30,7 +30,7 @@ def verify_coverage(scope, plan, receipts, test):
         if any(f"{kind}/{i}" not in checked for i in names):
             failures.append(kind)
     require(not failures, "missing coverage: " + repr(failures))
-    require(test["passed"] is True and test["exit_code"] == 0 and not test["timed_out"]
+    require(not test.get("output_truncated") and test["passed"] is True and test["exit_code"] == 0 and not test["timed_out"]
             and test["error"] is None and list(scope.test.command) == test["command"],
             "required tests did not pass")
     return {"candidate": scope.candidate, "test": digest(test), "status": "checked",

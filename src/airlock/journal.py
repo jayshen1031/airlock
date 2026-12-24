@@ -108,7 +108,8 @@ class Journal:
 @contextmanager
 def lease(store, *, create=False, readonly=False):
     """Kernel-held lock expires on process death, not on a wall-clock timeout."""
-    flags = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT | os.O_EXCL if create else 0)
+    flags = (os.O_RDONLY if readonly else os.O_RDWR) | os.O_NOFOLLOW\
+        | (os.O_CREAT | os.O_EXCL if create else 0)
     fd = os.open("owner.lock", flags, 0o600, dir_fd=store._run_fd)
     conn = None
     try:

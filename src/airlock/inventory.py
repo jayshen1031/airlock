@@ -137,7 +137,10 @@ def freeze(workspace, plan):
     start = workspace.revision_identity(), workspace.snapshot().fingerprint
     require(not _git(root, "ls-files", "-u"), "unmerged index")
     paths = {p for u in units.values() for p in u["paths"]}
-    tracked = set(workspace._git_paths(root, "diff", "--no-renames", "--no-ext-diff",
+    require(all(not (item[:1].islower() or item.startswith(b"S "))
+                for item in _git(root, "ls-files", "-v", "-z").split(b"\0") if item),
+            "hidden index entries require reconciliation")
+    tracked = set(workspace._git_paths(root, "diff", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
                                         "--name-only", "-z", base, "--"))
     untracked = set(workspace._git_paths(root, "ls-files", "-z", "--others", "--exclude-standard"))
     staged = set(workspace._git_paths(root, "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD"))
@@ -152,6 +155,7 @@ def freeze(workspace, plan):
             meta, raw = line.split(b"\t", 1)
             mode, kind, oid = meta.decode().split()
             entries[raw.decode()] = (mode, kind, oid)
+    require(not any(p.startswith(".airlock/runs/") for p in entries), "baseline contains run artifacts")
     evidence = {}
     for path in sorted(paths):
         before = None
