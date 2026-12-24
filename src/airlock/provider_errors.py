@@ -42,7 +42,7 @@ def classify_provider_error(error: BaseException) -> tuple[ProviderErrorKind, st
     stderr = str(evidence.get("stderr", ""))
     diagnostics = [m.strip() for m in re.findall(r"^ERROR:\s*(.+)$", stderr, re.M)]
     if diagnostics:
-        detail = diagnostics[-1]
+        detail = "\n".join(diagnostics)
     elif stderr:
         detail = stderr.strip() if len(stderr.strip().splitlines()) == 1 else ""
     else:
@@ -55,6 +55,8 @@ def classify_provider_error(error: BaseException) -> tuple[ProviderErrorKind, st
             return permanent, label
     if evidence.get("outcome_unknown") is True:
         return permanent, "outcome_unknown"
+    if len(set(diagnostics)) > 1:
+        return permanent, "unclassified"
     status = evidence.get("http_status")
     match = _STATUS.match(detail)
     if status is None and match:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import uuid
 from datetime import UTC, datetime
@@ -16,12 +17,17 @@ class RunStoreIntegrityError(RuntimeError):
 
 
 class RunStore:
-    def __init__(self, repository: Path) -> None:
+    def __init__(self, repository: Path, *, resume: str | None = None) -> None:
         timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        self.run_id = f"{timestamp}-{uuid.uuid4().hex[:8]}"
+        if resume is not None and not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}", resume):
+            raise ValueError("invalid run identity")
+        self.run_id = resume if resume is not None else f"{timestamp}-{uuid.uuid4().hex[:8]}"
         self.path = repository / ".airlock" / "runs" / self.run_id
         self.recovery_path: Path | None = None
-        self.path.mkdir(parents=True, exist_ok=False)
+        if self.path.resolve() != self.path.absolute():
+            raise RunStoreIntegrityError("linked run directory")
+        if resume is None:
+            self.path.mkdir(mode=0o700, parents=True, exist_ok=False)
         directory_stat = os.lstat(self.path)
         self._directory_identity = (directory_stat.st_dev, directory_stat.st_ino)
         directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
