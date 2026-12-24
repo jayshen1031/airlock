@@ -77,13 +77,35 @@ writes. Legacy runs stay readable as historical artifacts and cannot resume.
 * Reuse starts a new run against a revised candidate. It rechecks previously
   successful unit inputs, dependencies and test evidence, carries prior
   findings, and requires fresh tests and independent whole-candidate finals.
-  A rejected packet is held until at least one of its original sources or
-  dependencies changes. A removed addition retains the digest of its last
-  inventoried version. Keep the source run available. Any unresolved issue prevents approval.
+  Each rejected packet and whole-candidate decision keeps its original
+  evidence set. Reverting to an earlier rejected version or regrouping
+  unchanged evidence stops dispatch. A removed addition stays in the plan
+  with the digest of its last inventoried version. Keep the source run
+  available. Any unresolved issue prevents approval.
 * Replay is local and requires an existing complete receipt. It checks the
   current worktree and authorization against the journal without launching
   tests, providers or writes. Reject stale results. A replay grants no new
   approval. Existing single-call commands remain available unchanged.
+
+## Acceptance checks
+
+The two review rounds on 52d6cc2 and da9c088 share the following contracts.
+See [the first regressions](../tests/test_planned_boundaries.py) and
+[the cross-path cases](../tests/test_review_contracts.py). Numbers refer to
+the order in each independent report.
+
+| Contract | First round | Second round | Required behavior |
+| --- | --- | --- | --- |
+| Evidence identity | 1, 3, 8 | 1, 6, 7, 8, 9 | Preserve vetoes across versions. Compare staged modes and bytes with disk. Account for removed additions. Revalidate the original authorization path and use the recorded executable. |
+| Execution | 2, 4, 6, 7, 9, 10 | 2, 3, 5 | Treat contradictory diagnostics and signal exits as terminal. Supply bounded test evidence. Keep process group ownership through cleanup. Preserve legacy imports and nested cancellation. |
+| Decisions | 5 | 4, 10 | Accept exactly one complete decision. Invalid outputs produce an auditable blocked verdict, including on resume and replay. |
+
+Plan files remain v1. The journal protocol is v2. Pre-release v1 journals
+lack complete rejection history and remain historical only. Reopening a
+v2 run requires the same supplied and resolved plan paths. The provider
+group owner runs in its own POSIX session. Cleanup covers the process group
+it created. Providers that detach into another session require external
+isolation.
 
 ## Integration and limits
 

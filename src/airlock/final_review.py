@@ -47,13 +47,16 @@ def final_packet(scope, plan, receipts, test, history):
     return prompt, inventory, binding
 
 
+def final_disposition(value, binding):
+    require(type(value) is dict and set(value) == set(FINAL_SCHEMA["required"])
+            and all(value[k] == v for k, v in binding.items()), "wrong final review scope")
+    return disposition(value["result"])
+
+
 def finalize(scope, plan, receipts, test, history, finals):
     _, _, binding = final_packet(scope, plan, receipts, test, history)
     require(set(finals) == set(plan["reviewers"]), "missing independent final review")
     results = []
     for name in sorted(finals):
-        value = finals[name]
-        require(set(value) == set(FINAL_SCHEMA["required"])
-                and all(value[k] == v for k, v in binding.items()), "wrong final review scope")
-        results.append(disposition(value["result"]))
+        results.append(final_disposition(finals[name], binding))
     return combine(results)

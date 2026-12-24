@@ -138,6 +138,8 @@ def freeze(workspace, plan, *, previous_additions=None):
     start = workspace.revision_identity(), workspace.snapshot().fingerprint
     require(not _git(root, "ls-files", "-u"), "unmerged index")
     paths = {p for u in units.values() for p in u["paths"]}
+    require(not previous_additions or previous_additions.keys() <= paths,
+            "previous addition omitted from the reviewed scope")
     require(all(not (item[:1].islower() or item.startswith(b"S "))
                 for item in _git(root, "ls-files", "-v", "-z").split(b"\0") if item),
             "hidden index entries require reconciliation")
@@ -150,7 +152,17 @@ def freeze(workspace, plan, *, previous_additions=None):
                                    "--name-only", "-z", "HEAD", "--")
     require(not staged & dirty and not any(os.path.lexists(root / p) for p in deleted),
             "partially staged files must be reconciled")
-    changed = tracked | untracked
+    # Treat an index version as distinct until both bytes and mode agree
+    # with the worktree. Git can suppress mode changes and normalize content.
+    index_bytes = _git(root, "ls-files", "--stage", "-z")
+    index = {}
+    for entry in index_bytes.split(b"\0"):
+        if entry:
+            meta, name = entry.split(b"\t", 1)
+            mode, oid, stage = meta.decode().split()
+            require(stage == "0", "unmerged index")
+            index[name.decode()] = (mode, oid)
+    changed = tracked | untracked | staged | dirty
     require(changed <= paths, "missing changes: " + repr(sorted(changed - paths)))
     require(not _git(root, "ls-files", "-z", "--", ".airlock/runs"), "tracked run artifacts")
     entries = {}
@@ -168,6 +180,11 @@ def freeze(workspace, plan, *, previous_additions=None):
             require(kind == "blob" and mode in {"100644", "100755"}, "unsupported base object")
             before = {"mode": mode, "text": _git(root, "cat-file", "blob", oid).decode()}
         after = _regular(root, path)
+        if path in index and path not in dirty:
+            mode, oid = index[path]
+            require(after and after["mode"] == mode
+                    and after["text"].encode() == _git(root, "cat-file", "blob", oid),
+                    "index and worktree disagree: " + path)
         if before is None:
             if after is None:
                 require(previous_additions and path in previous_additions, "missing evidence: " + path)
@@ -181,8 +198,10 @@ def freeze(workspace, plan, *, previous_additions=None):
     gate = load_test_gate(root)
     require(gate is not None, "planned review requires a configured test gate")
     end = workspace.revision_identity(), workspace.snapshot().fingerprint
-    require(start == end, "candidate changed while freezing")
+    require(start == end and index_bytes == _git(root, "ls-files", "--stage", "-z"),
+            "candidate or index changed while freezing")
     identity = {"root": str(root), "base": base, "revision": start[0], "workspace": start[1],
+                "index": {p: list(index[p]) for p in sorted(paths & index.keys())},
                 "plan": digest(plan), "gate": digest(config), "changes": sorted(changed),
                 "additions": additions, "objects": {p: digest(v) for p, v in evidence.items()}}
     return Scope(identity, evidence, order, units, gate)

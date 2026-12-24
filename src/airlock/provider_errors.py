@@ -52,9 +52,11 @@ def classify_provider_error(error: BaseException) -> tuple[ProviderErrorKind, st
     if kind is not None and kind not in ("transport", "http"):
         return permanent, kind if kind in dict(_DENIALS) else "unclassified"
     # Contradictory diagnostics can veto a retry but never authorize one.
+    explicit = str(evidence.get("error") or "").strip()
+    veto = "\n".join((stderr, explicit, str(error)))
     for label, pattern in _DENIALS:
-        if re.search(pattern, detail, re.I) or (diagnostics and label != "invalid_output"
-                                              and re.search(pattern, stderr, re.I)):
+        if re.search(pattern, detail, re.I) or (label != "invalid_output"
+                                              and re.search(pattern, veto, re.I)):
             return permanent, label
     if evidence.get("outcome_unknown") is True:
         return permanent, "outcome_unknown"
@@ -75,17 +77,28 @@ def classify_provider_error(error: BaseException) -> tuple[ProviderErrorKind, st
             if code == 403:
                 return permanent, "permission"
         return permanent, "unclassified"
-    if len(stderr.strip().splitlines()) > 1 or evidence.get("exit_code") == 0:
-        return permanent, "unclassified"
-    if len({m[1] for m in _STATUS.finditer(detail)}) > 1:
-        return permanent, "unclassified"
-    match = _STATUS.match(detail)
-    if status is None and match:
-        status = int(match[1])
-    if status is not None:
-        if type(status) is not int or match and int(match[1]) != status:
+    if "exit_code" in evidence:
+        code = evidence["exit_code"]
+        if type(code) is not int or code <= 0:
             return permanent, "unclassified"
-        if status in (429, 502, 503) and stderr.strip() and not match:
+    if len(stderr.strip().splitlines()) > 1:
+        return permanent, "unclassified"
+    if explicit and stderr.strip() and explicit != stderr.strip():
+        # Legacy adapters attach a copy of the same diagnostic with an exit prefix.
+        prefix = f"{(evidence.get('command') or [''])[0]} exited with {evidence.get('exit_code')}: "
+        if explicit != prefix + stderr.strip():
+            return permanent, "unclassified"
+    statuses = {int(m[1]) for m in _STATUS.finditer(veto)}
+    if status is not None:
+        if type(status) is not int:
+            return permanent, "unclassified"
+        statuses.add(status)
+    if len(statuses) > 1:
+        return permanent, "unclassified"
+    if statuses:
+        status = statuses.pop()
+        if status in (429, 502, 503) and not _STATUS.match(detail) and (
+                stderr.strip() or explicit or "http_status" not in evidence):
             return permanent, "unclassified"
         if status in (429, 502, 503):
             return ProviderErrorKind.TRANSIENT, f"http_{status}"

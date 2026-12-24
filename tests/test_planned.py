@@ -155,6 +155,9 @@ def test_no_false_approval(case, failure):
         assert review()[0].verdict == Verdict.REJECT
         assert not provider.calls
         return
+    if failure in ("incomplete", "wrong_final"):
+        assert review()[0].verdict == Verdict.BLOCKED
+        return
     if failure == "unknown":
         with pytest.raises(KeyboardInterrupt):
             review()

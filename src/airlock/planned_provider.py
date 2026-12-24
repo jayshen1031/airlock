@@ -38,7 +38,13 @@ class LocalProvider:
         return {"provider": self.name, "model": self.model, "path": str(path), "sha256": self._sha}
 
     def invoke(self, run, key, request):
+        require(self._binary is not None, "provider identity must be verified before dispatch")
+        path = self._binary[0]
+        stat = path.stat()
+        require(self._binary == (path, stat.st_dev, stat.st_ino, stat.st_size,
+                                 stat.st_mtime_ns, stat.st_ctime_ns), "provider binary changed")
         command = self.adapter.command(request)
+        command[0] = str(path)
         if self.model:
             index = -1 if command[-1] == "-" else len(command)
             command[index:index] = ["--model", self.model]
@@ -64,14 +70,30 @@ def read_packet(run, key, provider, prompt, schema, timeout, attachment):
 
 
 def output(evidence):
+    require(not evidence.get("invalid_encoding"), "invalid response encoding")
     value = strict_json(evidence["output"])
-    require(type(value) is dict and not value.get("is_error"), "invalid provider response")
+    require(type(value) is dict, "invalid provider response")
+    if "structured_output" not in value and not isinstance(value.get("result"), str):
+        return value  # Direct protocol object. The exact packet schema is checked by the caller.
+    metadata = {
+        "type", "subtype", "is_error", "duration_ms", "duration_api_ms", "num_turns",
+        "stop_reason", "session_id", "total_cost_usd", "usage", "modelUsage", "uuid",
+        "permission_denials", "terminal_reason", "fast_mode_state", "fast_mode_disabled_reason",
+        "api_error_status", "result", "structured_output",
+    }
+    require(value.keys() <= metadata and value.get("type", "result") == "result"
+            and value.get("subtype", "success") == "success"
+            and value.get("is_error", False) is False and value.get("api_error_status") is None
+            and value.get("terminal_reason") in (None, "success", "completed", "end_turn")
+            and value.get("stop_reason") in (None, "end_turn", "stop_sequence", "tool_use")
+            and not value.get("permission_denials"), "invalid provider envelope")
     if "structured_output" in value:
-        value = value["structured_output"]
-    elif isinstance(value.get("result"), str):
-        value = strict_json(value["result"])
-    require(type(value) is dict, "invalid object")
-    return value
+        require(value.get("result") in (None, ""), "contradictory decisions")
+        payload = value["structured_output"]
+    else:
+        payload = strict_json(value["result"])
+    require(type(payload) is dict, "invalid object")
+    return payload
 
 
 def write_repair(run, key, provider, root, prompt, timeout):

@@ -101,8 +101,8 @@ def test_incomplete_planned_schema(case, which):
             target = value["rows"][0] if which == "rows" else value
             del target["result"]["reasonable"]
     reviewer.hook = malformed
-    with pytest.raises(ValueError, match="schema"):
-        review()
+    verdict, _ = review()
+    assert verdict.verdict == Verdict.BLOCKED and "schema" in verdict.summary
 
 
 def test_cancellation_after_launcher_exit(tmp_path):

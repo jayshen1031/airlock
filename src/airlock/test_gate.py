@@ -49,7 +49,8 @@ class TestResult:
 
     @property
     def infrastructure_failure(self) -> bool:
-        return self.timed_out or self.error is not None
+        return (self.timed_out or self.error is not None
+                or self.exit_code is None or self.exit_code < 0)
 
     def to_dict(self) -> dict[str, Any]:
         return {

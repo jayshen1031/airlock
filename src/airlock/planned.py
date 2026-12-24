@@ -8,7 +8,7 @@ from .accounting import metrics, progress
 from .batching import BATCH_SCHEMA, batch_key, binding, plan_batches, resolve_impact, size
 from .coverage import disposition, obligations
 from .execution import execute
-from .final_review import FINAL_SCHEMA, combine, final_packet, finalize
+from .final_review import FINAL_SCHEMA, combine, final_disposition, final_packet, finalize
 from .inventory import PlannedWorkspace, digest, encode, freeze, require, strict_json, validate_plan
 from .journal import Halt, lease
 from .models import ReviewResult, Severity, Verdict
@@ -24,6 +24,17 @@ def record(run, key, value, **options):
         require(run.records[key] == value, "mismatched checkpoint: " + key)
         return run.records[key]
     return run.put(key, value, **options)
+
+
+class InvalidDecision(ValueError):
+    """Only a malformed reviewer response maps to a blocked decision."""
+
+
+def _validate_response(validate, *args):
+    try:
+        return validate(*args)
+    except (ValueError, RecursionError) as exc:
+        raise InvalidDecision(f"Invalid reviewer response: {exc}") from exc
 
 
 def verified_rows(value, questions):
@@ -68,13 +79,12 @@ def _previous(root, reuse, plan, runtime):
         final_scope = next(v for k, v in source.records.items()
                            if k.endswith("/scope") and digest(v) == end["candidate"])
         return {"additions": final_scope["additions"],
-                "rejected_objects": final_scope["objects"] if end["result"]["verdict"] == "reject" else None,
                 "packets": end["packets"], "history": end["history"], "source": reuse,
                 "head": source.head, "candidate": end["candidate"]}
 
 
 def _runtime(root, reviewers, writer):
-    return {"root": str(root), "protocol": 1,
+    return {"root": str(root), "protocol": 2,
             "reviewers": {k: v.identity() for k, v in reviewers.items()},
             "writer": writer.identity() if writer else None}
 
@@ -83,11 +93,19 @@ def _add_rejection(history, identity, result, packets):
     # A negative disposition stays attached to its entire joint evidence
     # frontier, even through later partial rounds and changes of grouping.
     rejected = [p for p in packets.values() if not p["eligible"]]
-    history.append({"candidate": digest(identity), "result": result.to_dict(), "rejected": rejected})
+    history.append({"candidate": digest(identity), "result": result.to_dict(),
+                    "rejected": rejected, "objects": identity["objects"]})
 
 
 def _require_changed_evidence(scope, history):
     for assessment in history:
+        # Whole-candidate vetoes and failed gates have no negative packet.
+        # Compare every version on its original domain, ignoring regrouping.
+        if not assessment["rejected"]:
+            original = assessment["objects"]
+            require(original.keys() <= scope.identity["objects"].keys(), "lost rejected evidence")
+            require(any(scope.identity["objects"][p] != prior for p, prior in original.items()),
+                    "rejected evidence is unchanged")
         for packet in assessment["rejected"]:
             evidence = packet["inputs"]
             require(evidence.keys() <= scope.identity["objects"].keys(), "lost rejected evidence")
@@ -118,7 +136,7 @@ class Round:
             return read_packet(self.run, attempt, self.reviewers[reviewer], prompt, schema,
                                self.timeout, attachment)
         raw = execute(self.run, self.prefix + key, request, invoke, self.guard, retry=True)
-        return output(raw)
+        return _validate_response(output, raw)
 
     def units(self, prompts, test, previous):
         context = {k: self.plan[k] for k in ("author", "base", "grant", "reviewers")}
@@ -139,7 +157,7 @@ class Round:
                 prior = {key: old["binding"]} if old and old["eligible"] else {}
                 reuse = resolve_impact(prior, {key: fingerprint})[key] == "reuse"
                 value = old["value"] if reuse else self.read("batch/" + key, reviewer, prompt, BATCH_SCHEMA)
-                verified = verified_rows(value, questions)
+                verified = _validate_response(verified_rows, value, questions)
                 eligible = all(r["result"]["verdict"] == "approve" for r in verified)
                 inputs = {p: self.scope.identity["objects"][p] for p in data["files"]}
                 packet = {"inputs": inputs, "binding": fingerprint, "value": value, "eligible": eligible,
@@ -173,11 +191,12 @@ class Round:
         if any(r.verdict is not Verdict.APPROVE for r in results):
             return combine(results)
         self.guard()
-        prompt, inventory, _ = final_packet(self.scope, self.plan, rows, test, history)
+        prompt, inventory, expected = final_packet(self.scope, self.plan, rows, test, history)
         record(self.run, self.prefix + "inventory", inventory)
         finals = {}
         for reviewer in sorted(self.reviewers):
             finals[reviewer] = self.read("final/" + reviewer, reviewer, prompt, FINAL_SCHEMA, inventory)
+            _validate_response(final_disposition, finals[reviewer], expected)
         self.guard()
         return finalize(self.scope, self.plan, rows, test, history, finals)
 
@@ -227,11 +246,12 @@ def _drive(run, workspace, plan, reviewers, writer, limit, timeout, authorized, 
         current = Round(run, index, workspace, plan, reviewers, timeout, authorized, additions)
         require(expected is None or current.scope.identity == expected, "writer output changed")
         require(current.scope.candidate != prior.get("candidate"), "same candidate: replay the existing run")
-        require(current.scope.identity["objects"] != prior.get("rejected_objects"),
-                "rejected evidence is unchanged")
         progress.add(digest(current.scope.identity["objects"]))
         _require_changed_evidence(current.scope, history)
-        result = current.review(previous, history)
+        try:
+            result = current.review(previous, history)
+        except InvalidDecision as exc:
+            result = ReviewResult(Verdict.BLOCKED, str(exc))
         current.guard()
         previous = current.packets
         record(run, prefix + "assessment", {"result": result.to_dict(), "packets": previous})
@@ -258,7 +278,8 @@ def planned_review(repository, plan_path, reviewers, *, writer=None, resume=None
                    replay=None, max_iterations=3, timeout=600, on_open=None):
     workspace = PlannedWorkspace(Path(repository))
     root = workspace.root
-    path = Path(plan_path).resolve(strict=True)
+    supplied = Path(plan_path).absolute()
+    path = supplied.resolve(strict=True)
     require(not path.is_relative_to(root), "plan must be supplied outside the candidate")
     plan = strict_json(path.read_text(encoding="utf-8"))
     validate_plan(plan)
@@ -280,10 +301,12 @@ def planned_review(repository, plan_path, reviewers, *, writer=None, resume=None
             _check_receipt(run)
         source = existing["reuse"] if existing else reuse
         record(run, "start", {"plan": plan, "runtime": runtime, "timeout": timeout,
+                              "authority": [str(supplied), str(path)],
                               "iterations": max_iterations, "reuse": source})
         prior = record(run, "prior", _previous(root, source, plan, runtime))
         def authorized():
-            require(strict_json(path.read_text(encoding="utf-8")) == plan
+            require(supplied.resolve(strict=True) == path
+                    and digest(strict_json(supplied.read_text(encoding="utf-8"))) == digest(plan)
                     and runtime == _runtime(root, reviewers, writer), "authorization or runtime changed")
         authorized()
         try:
