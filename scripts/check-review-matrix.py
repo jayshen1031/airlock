@@ -1,4 +1,4 @@
-"""Reconcile all six #40 reports against an actual synthetic pytest JUnit run."""
+"""Reconcile in-scope findings from seven #40 reports against an actual synthetic pytest JUnit run."""
 from __future__ import annotations
 
 import sys
@@ -73,12 +73,17 @@ REPORTS = {
         ("A", "receipt_gap"),
         ("D", "timeout_identity"),
     ]),
+    "309c654": ("test_core_approval", [
+        ("DWA", "ignored_gate_input"),
+        ("DWA", "legacy_error_envelope"),
+    ]),
 }
 
 
 # Freeze the accepted scenario counts as well as the finding IDs. A
 # filtered JUnit report must not pass by retaining a single parameter.
 EXPECTED = {
+    "309c654": (3, 4),
     "3447618": (1, 1, 2, 2, 5, 1, 2),
     "52d6cc2": (1, 5, 2, 1, 2, 1, 1, 1, 1, 1),
     "da9c088": (1, 6, 1, 9, 2, 1, 2, 1, 1, 5),
@@ -98,11 +103,13 @@ def check(path):
         if len(matches) != 1 or any(c.tag in {"failure", "skipped", "error"} for c in matches[0]):
             failed.append(key)
     for commit, (module, checks) in REPORTS.items():
-        for number, (axes, key) in enumerate(checks, start=1):
+        # Preserve report numbering. The other five R7 observations are tracked in #42.
+        numbers = (2, 5) if commit == "309c654" else range(1, len(checks) + 1)
+        for index, (number, (axes, key)) in enumerate(zip(numbers, checks, strict=True)):
             matches = [case for case in cases if case.get("classname", "").split(".")[-1] == module
                        and case.get("name", "").split("[")[0] == "test_" + key]
             names = {case.get("name") for case in matches}
-            valid = len(names) == len(matches) == EXPECTED[commit][number - 1] and all(
+            valid = len(names) == len(matches) == EXPECTED[commit][index] and all(
                 child.tag not in ("skipped", "error", "failure") for case in matches for child in case)
             label = f"{commit}/{number}"
             if not valid:
@@ -111,7 +118,7 @@ def check(path):
                 counts.update(axes)
             print(label, axes, key, len(matches), "pass" if valid else "incomplete")
     total = sum(len(checks) for _, checks in REPORTS.values())
-    if failed or total != 52:
+    if failed or total != 54:
         raise SystemExit(f"Incomplete matrix ({total} rows): {failed}")
     print(f"{total} findings reconciled. Dispatch {counts['D']}, writes {counts['W']}, approval {counts['A']}.")
 

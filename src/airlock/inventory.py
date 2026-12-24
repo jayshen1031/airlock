@@ -186,7 +186,7 @@ def _workspace_identity(workspace):
     with ThreadPoolExecutor(max_workers=1) as pool:
         revision = pool.submit(workspace.revision_identity)
         snapshot = workspace.snapshot()
-        return revision.result(), snapshot.fingerprint
+        return revision.result(), snapshot.fingerprint, snapshot.ignored_fingerprint
 
 
 def freeze(workspace, plan, *, previous_additions=None):
@@ -284,6 +284,7 @@ def freeze(workspace, plan, *, previous_additions=None):
     require(start == end and index_bytes == _git(root, "ls-files", "-v", "--stage", "-z"),
             "candidate or index changed while freezing")
     identity = {"root": str(root), "base": base, "revision": start[0], "workspace": start[1],
+                "ignored": start[2],
                 "index": {p: list(index[p]) for p in sorted(paths & index.keys())},
                 "plan": digest(plan), "gate": digest(config), "changes": sorted(changed),
                 # Provenance binds audit and cache receipts. Veto and progress

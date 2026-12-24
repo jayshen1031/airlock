@@ -103,7 +103,18 @@ finding can exercise several controls. Numbers follow each report in order.
 | Execution | 2, 4, 6, 7, 9, 10 | 2, 3, 5 | 1, 2, 3, 6 | 1, 5, 6, 7 | 3, 8 | 3, 4, 5 | No fallback from recovery to repair. Require concordant retry evidence. Deliver complete input and stop the provider group on controller loss or timeout. |
 | Decisions | 5 | 4, 10 | 7, 8, 9 | 2, 8 | 1, 6, 7 | 6 | Require one complete decision and a complete typed test receipt. Invalid model output must remain blocked through recovery and replay. |
 
-The 52 findings map to 135 scenarios. The CLI tests run synthetic
+[Review seven](../tests/test_core_approval.py) adds checks for two approval blockers.
+The other five observations remain in [#42](https://github.com/jayshen1031/airlock/issues/42).
+
+* 7.2 — Compare the separate digest of auditable Git-ignored files before
+  and after a planned write. If it changes, stop before further review.
+  Keep the edits and failure evidence. Generated caches and run artifacts
+  retain their existing exclusions. Ignored file contents stay local.
+* 7.5 — Both single-call commands and planned review apply the same provider
+  envelope checks before extracting a decision. An explicit error blocks
+  approval and repair even if the embedded decision says approve.
+
+The 54 in-scope findings map to 142 scenarios. The CLI tests run synthetic
 executables and inspect call logs, filesystem effects and final receipts.
 The compound cases cancel a suspended controller during a writer and a test,
 restore drifted writer output before resuming, and inspect a crash between
@@ -115,9 +126,9 @@ with `python -m pytest -q --junitxml=report.xml` and
 `python scripts/check-review-matrix.py report.xml`. Keep reports outside
 any candidate you intend to review.
 
-Plan files remain v1. Runtime protocol v6 binds the new gate and execution
-rules. Pre-release v1 through v5 records remain historical only. Reopening
-a v6 run requires the same supplied and resolved plan paths. Invalid evidence
+Plan files remain v1. Runtime protocol v7 binds the ignored-input digest.
+Pre-release v1 through v6 records remain historical only. Reopening
+a v7 run requires the same supplied and resolved plan paths. Invalid evidence
 is rejected before the journal transaction. Unrepresentable call responses
 leave an explicit failure and a hold on redispatch.
 Evidence must round-trip through finite UTF-8 JSON with at most 128 levels

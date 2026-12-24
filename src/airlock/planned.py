@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 
 from .accounting import metrics, progress
+from .adapters.base import ProviderError
 from .batching import _require_changed_evidence, BATCH_SCHEMA, batch_key, binding, plan_batches, resolve_impact, size
 from .coverage import disposition, obligations
 from .evidence import verify_outcome, verify_test
@@ -71,7 +72,7 @@ def _previous(root, reuse, plan, runtime):
 
 
 def _runtime(root, reviewers, writer):
-    return {"root": str(root), "protocol": 6,
+    return {"root": str(root), "protocol": 7,
             "reviewers": {k: v.identity() for k, v in reviewers.items()},
             "writer": writer.identity() if writer else None}
 
@@ -123,6 +124,9 @@ def execute_unit(current, operation, *, reviewer=None, batch=None):
         def write(attempt):
             raw = write_repair(run, attempt, current.writer, current.ws.root, prompt, current.timeout)
             after = freeze(current.ws, plan, previous_additions=scope.identity["additions"])
+            if scope.identity["ignored"] != after.identity["ignored"]:
+                raise ProviderError("writer changed ignored inputs outside the review inventory",
+                                    {"mutated": True, "evidence": raw})
             require(all(scope.identity[k] == after.identity[k] for k in ("revision", "gate")),
                     "writer changed revision or gate")
             return {"evidence": raw, "next": after.identity}
