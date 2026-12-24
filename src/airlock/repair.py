@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 from airlock.adapters.base import AgentAdapter
+from .evidence import run_adapter
 from airlock.git_workspace import GitWorkspace, GitWorkspaceError
 from airlock.models import AgentMode, AgentRequest, ReviewResult, Severity, Verdict
 from airlock.review import render_review_markdown, review_repository
@@ -215,7 +216,7 @@ def repair_repository(
             writer_started = time.monotonic()
             try:
                 planned_command = writer.command(writer_request)
-                writer_result = writer.run(writer_request)
+                writer_result = run_adapter(writer, writer_request)
             except KeyboardInterrupt:
                 result = _blocked("Repair loop canceled by user.")
                 evidence = {

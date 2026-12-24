@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
+from airlock.inventory import require, strict_json
 from airlock.models import ReviewResult
 
 
@@ -47,24 +47,33 @@ REVIEW_SCHEMA: dict[str, Any] = {
 }
 
 
-def parse_review_json(output: str) -> ReviewResult:
-    """Parse a provider's final JSON, tolerating Claude's JSON envelope."""
-    try:
-        value = json.loads(output)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"reviewer returned invalid JSON: {exc.msg}") from exc
+def parse_provider_payload(output: str) -> dict[str, Any]:
+    """Validate the outer status before either review path uses the decision."""
+    value = strict_json(output)
+    require(type(value) is dict, "invalid provider response")
+    if "structured_output" not in value and not isinstance(value.get("result"), str):
+        return value  # Direct protocol object. The exact packet schema is checked by the caller.
+    metadata = {
+        "type", "subtype", "is_error", "duration_ms", "duration_api_ms", "num_turns",
+        "stop_reason", "session_id", "total_cost_usd", "usage", "modelUsage", "uuid",
+        "permission_denials", "terminal_reason", "fast_mode_state", "fast_mode_disabled_reason",
+        "api_error_status", "result", "structured_output",
+    }
+    require(value.keys() <= metadata and value.get("type", "result") == "result"
+            and value.get("subtype", "success") == "success"
+            and value.get("is_error", False) is False and value.get("api_error_status") is None
+            and value.get("terminal_reason") in (None, "success", "completed", "end_turn")
+            and value.get("stop_reason") in (None, "end_turn", "stop_sequence", "tool_use")
+            and not value.get("permission_denials"), "invalid provider envelope")
+    if "structured_output" in value:
+        require(value.get("result") in (None, ""), "contradictory decisions")
+        payload = value["structured_output"]
+    else:
+        payload = strict_json(value["result"])
+    require(type(payload) is dict, "invalid object")
+    return payload
 
-    if isinstance(value, dict) and "structured_output" in value:
-        value = value["structured_output"]
-    elif isinstance(value, dict) and set(value) != {
-        "verdict",
-        "summary",
-        "findings",
-    }:
-        result = value.get("result")
-        if isinstance(result, str):
-            try:
-                value = json.loads(result)
-            except json.JSONDecodeError:
-                pass
-    return ReviewResult.from_dict(value)
+
+def parse_review_json(output: str) -> ReviewResult:
+    """Legacy decisions may omit reasonable. Envelope rules are shared."""
+    return ReviewResult.from_dict(parse_provider_payload(output))

@@ -18,6 +18,7 @@ class GitWorkspaceError(RuntimeError):
 class WorkspaceSnapshot:
     fingerprint: str
     status: str
+    ignored_fingerprint: str
 
 
 class GitWorkspace:
@@ -213,6 +214,9 @@ class GitWorkspace:
                 )
             elif path.is_file():
                 self._digest_field(digest, b"untracked-file", path.read_bytes())
+        # Keep a separate digest so a planned edit cannot mask changes
+        # to inputs absent from the Git diff. Never publish their contents.
+        ignored_digest = hashlib.sha256()
         ignored = self._git_paths(
             self.root,
             "ls-files",
@@ -225,13 +229,15 @@ class GitWorkspace:
             path = self.root / relative
             if self._audit_excluded(relative):
                 continue
-            self._digest_field(digest, b"ignored-path", os.fsencode(relative))
+            self._digest_field(ignored_digest, b"ignored-path", os.fsencode(relative))
+            self._digest_field(ignored_digest, b"mode", str(path.lstat().st_mode).encode())
             if path.is_symlink():
                 self._digest_field(
-                    digest, b"ignored-symlink", os.fsencode(os.readlink(path))
+                    ignored_digest, b"ignored-symlink", os.fsencode(os.readlink(path))
                 )
             elif path.is_file():
-                self._digest_field(digest, b"ignored-file", path.read_bytes())
+                self._digest_field(ignored_digest, b"ignored-file", path.read_bytes())
+        self._digest_field(digest, b"ignored", ignored_digest.digest())
         for current, directories, _ in os.walk(self.root, followlinks=False):
             current_path = Path(current)
             kept: list[str] = []
@@ -244,4 +250,5 @@ class GitWorkspace:
                     digest, b"workspace-directory", os.fsencode(relative)
                 )
             directories[:] = kept
-        return WorkspaceSnapshot(fingerprint=digest.hexdigest(), status=status)
+        return WorkspaceSnapshot(fingerprint=digest.hexdigest(), status=status,
+                                 ignored_fingerprint=ignored_digest.hexdigest())

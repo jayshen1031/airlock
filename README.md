@@ -25,6 +25,11 @@ their licenses, terms, subscriptions, or acceptable-use policies.
 
 ## Review and repair workflows
 
+For large changes, [planned independent review](docs/planned-review.md)
+supports explicit scope, resumable batches, impact-based reuse, and a
+separate whole-candidate decision. Run `airlock capabilities` to inspect
+the local registry.
+
 ```text
 writer changes the repository
   -> airlock captures tracked, staged, and untracked changes

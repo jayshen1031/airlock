@@ -9,6 +9,7 @@ import time
 from typing import Callable
 
 from airlock.adapters.base import AgentAdapter, ProviderError
+from .evidence import run_adapter
 from airlock.git_workspace import GitWorkspace, GitWorkspaceError
 from airlock.models import (
     AgentRequest,
@@ -207,6 +208,8 @@ def _enforce_test_gate(
         return result
     if test_result.infrastructure_failure:
         detail = "timed out" if test_result.timed_out else test_result.error
+        if not detail:
+            detail = f"abnormal process termination ({test_result.exit_code})"
         return ReviewResult(
             verdict=Verdict.BLOCKED,
             summary=f"Configured test gate could not complete: {detail}",
@@ -291,17 +294,16 @@ def review_repository(
             store.write_json("test-result.json", test_result.to_dict())
         except (GitWorkspaceError, RunStoreIntegrityError, OSError) as exc:
             return _recover_test_gate_failure(store, test_result, str(exc)), store
-        if (
-            before_test.fingerprint != after_test.fingerprint
-            or before_test_revision != after_test_revision
-        ):
+        mutated = (before_test.fingerprint != after_test.fingerprint
+                   or before_test_revision != after_test_revision)
+        if mutated or test_result.infrastructure_failure:
             result = ReviewResult(
                 verdict=Verdict.BLOCKED,
-                summary=(
-                    "Configured test gate changed the workspace; Airlock left the "
-                    "changes intact and did not invoke the reviewer."
-                ),
+                summary="Configured test gate changed the workspace; Airlock left the "
+                        "changes intact and did not invoke the reviewer.",
             )
+            if not mutated:
+                result = _enforce_test_gate(result, test_result)
             try:
                 store.write_json("review.json", result.to_dict())
                 store.write_text("review.md", render_review_markdown(task, result))
@@ -310,7 +312,7 @@ def review_repository(
                     {
                         "run_id": store.run_id,
                         "status": "blocked",
-                        "reason": "test gate mutated the workspace",
+                        "reason": "test gate mutated the workspace" if mutated else result.summary,
                     },
                 )
             except RunStoreIntegrityError as exc:
@@ -353,7 +355,7 @@ def review_repository(
         provider_result = None
         provider_error = None
         try:
-            provider_result = adapter.run(
+            provider_result = run_adapter(adapter,
                 AgentRequest(
                     prompt=prompt,
                     cwd=workspace.root,
