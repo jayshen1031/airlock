@@ -13,6 +13,10 @@ from .inventory import PlannedWorkspace, digest, encode, require, strict_json
 from .run_store import RunStore
 
 
+class InvalidRecord(ValueError):
+    """The proposed value cannot survive durable serialization."""
+
+
 class Halt(Exception):
     """A known interruption, never a verdict."""
 
@@ -90,7 +94,11 @@ class Journal:
     def put(self, name, value, *, status="running"):
         require(self.token is not None, "strict replay has no such evidence: " + name)
         require(name not in self.records, "checkpoint already committed")
-        body = encode(value)
+        try:
+            body = encode(value)
+            validated = strict_json(body)
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+            raise InvalidRecord("invalid checkpoint evidence") from exc
         created = time.time()
         seq = len(self.records) + 1
         fingerprint = digest([self.store.run_id, self.head, seq, name, body, created, self.token])
@@ -100,7 +108,7 @@ class Journal:
             self.conn.execute("INSERT INTO log VALUES(?,?,?,?,?,?)",
                               (seq, name, body, created, self.token, fingerprint))
             self.conn.execute("UPDATE owner SET head=?, status=?", (fingerprint, status))
-        self.records[name] = strict_json(body)
+        self.records[name] = validated
         self.head = fingerprint
         return self.records[name]
 

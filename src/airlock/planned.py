@@ -84,7 +84,7 @@ def _previous(root, reuse, plan, runtime):
 
 
 def _runtime(root, reviewers, writer):
-    return {"root": str(root), "protocol": 3,
+    return {"root": str(root), "protocol": 4,
             "reviewers": {k: v.identity() for k, v in reviewers.items()},
             "writer": writer.identity() if writer else None}
 
@@ -175,7 +175,7 @@ class Round:
     def review(self, previous, history):
         prompts = plan_batches(self.scope, self.plan)
         test = execute(self.run, self.prefix + "tests", {"candidate": self.scope.candidate},
-                       lambda _: run_test_gate(self.ws.root, self.scope.test).to_dict(), self.guard)
+                       lambda _: run_test_gate(self.ws.root, self.scope.test, check=self.run.check).to_dict(), self.guard)
         require(not test["output_truncated"], "incomplete test evidence")
         self.test = test
         if not test["passed"]:

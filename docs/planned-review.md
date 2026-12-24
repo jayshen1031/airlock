@@ -66,14 +66,16 @@ Use the same plan, mode, repository, providers, limits and timeout on
 resume or replay. An interrupted review uses the same --resume option.
 The sole owner holds a local filesystem lock. A new owner acquires a fresh
 fencing token after the previous process exits. Cancellation records a
-durable request. Only the live owner stops its own provider group. A running
-test gate retains its own timeout. Cancellation and lost responses never
+durable request. Each POSIX test or planned provider has a private process group.
+Its leader enforces the deadline and observes controller loss independently. Cancellation and lost responses never
 authorize redispatch. Reconcile uncertain activity externally, especially
 writes. Legacy runs stay readable as historical artifacts and cannot resume.
 
 * Resume verifies the journal and the live candidate. Committed work is
   skipped. A durably captured response can be validated without redispatch.
-  Only allowlisted transport errors can use the two remaining retries.
+  Only an allowlisted, consistent transport or HTTP failure can use the
+  two remaining retries. Unknown fields, conflicting status, decision
+  output and malformed flags stop further calls.
 * Reuse starts a new run against a revised candidate. It rechecks previously
   successful unit inputs, dependencies and test evidence, carries prior
   findings, and requires fresh tests and independent whole-candidate finals.
@@ -89,30 +91,40 @@ writes. Legacy runs stay readable as historical artifacts and cannot resume.
 
 ## Acceptance checks
 
-The [acceptance matrix](../scripts/check-review-matrix.py) links the three
+The [acceptance matrix](../scripts/check-review-matrix.py) links all four
 independent reports to synthetic checks. D measures dispatch, W covers
 write behavior, and A checks whether a result can permit approval. One
 finding can exercise several controls. Numbers follow each report in order.
 
-| Contract | [52d6cc2](../tests/test_planned_boundaries.py) | [da9c088](../tests/test_review_contracts.py) | [11122f5](../tests/test_review_matrix.py) | Required behavior |
-| --- | --- | --- | --- | --- |
-| Evidence identity | 1, 3, 8 | 1, 6, 7, 8, 9 | 4, 5 | Check the baseline, index, visible inventory and worktree. Compare vetoes by current contents and modes, keeping removal provenance separately. Revalidate authorization and the selected executable. |
-| Execution | 2, 4, 6, 7, 9, 10 | 2, 3, 5 | 1, 2, 3, 6 | No fallback from recovery to repair. Require concordant retry evidence. Deliver complete input and stop the provider group on controller loss or timeout. |
-| Decisions | 5 | 4, 10 | 7, 8, 9 | Require one complete decision and a complete typed test receipt. Invalid model output must remain blocked through recovery and replay. |
+| Contract | [52d6cc2](../tests/test_planned_boundaries.py) | [da9c088](../tests/test_review_contracts.py) | [11122f5](../tests/test_review_matrix.py) | [50419ac](../tests/test_review_acceptance.py) | Required behavior |
+| --- | --- | --- | --- | --- | --- |
+| Evidence identity | 1, 3, 8 | 1, 6, 7, 8, 9 | 4, 5 | 3, 4 | Check the baseline, index, visible inventory and worktree. Compare vetoes by current contents and modes, keeping removal provenance separately. Revalidate authorization and the selected executable. |
+| Execution | 2, 4, 6, 7, 9, 10 | 2, 3, 5 | 1, 2, 3, 6 | 1, 5, 6, 7 | No fallback from recovery to repair. Require concordant retry evidence. Deliver complete input and stop the provider group on controller loss or timeout. |
+| Decisions | 5 | 4, 10 | 7, 8, 9 | 2, 8 | Require one complete decision and a complete typed test receipt. Invalid model output must remain blocked through recovery and replay. |
 
+The 37 findings map to 103 scenarios. The CLI tests run synthetic
+executables and inspect call logs, filesystem effects and final receipts.
+They exercise controller death and suspension separately, malformed UTF-8
+in repair, resume and replay, and removal after two different additions.
 CI checks the same JUnit evidence produced by the test command. Missing,
 skipped, duplicate or failing mapped cases stop reconciliation. Run locally
 with `python -m pytest -q --junitxml=report.xml` and
 `python scripts/check-review-matrix.py report.xml`. Keep reports outside
 any candidate you intend to review.
 
-Plan files remain v1. Journal v3 distinguishes the reviewed contents from
-removal proofs. Pre-release v1 and v2 journals remain historical only.
-Reopening a v3 run requires the same supplied and resolved plan paths.
+Plan files remain v1. Runtime protocol v4 binds the new gate and execution
+rules. Pre-release v1 through v3 records remain historical only. Reopening
+a v4 run requires the same supplied and resolved plan paths. Invalid evidence
+is rejected before the journal transaction. Unrepresentable call responses
+leave an explicit failure and a hold on redispatch.
 Evidence must round-trip through finite UTF-8 JSON with at most 128 levels
 of nesting. A private temporary input file supplies the complete prompt.
-The provider group owner watches a controller-only pipe and an independent
-deadline in its own POSIX session. Cleanup covers that group. Providers
+Linux launches a private verified provider snapshot via an open descriptor.
+Other POSIX hosts use a verified copy inside a private read-only directory.
+The host account and its temporary storage must be trusted. Use standalone
+executables that support relocation. The configured test command is operator
+supplied. Capture failures block both review and repair. Cleanup covers
+the private group. Providers
 that detach into a separate session require external isolation.
 
 ## Integration and limits

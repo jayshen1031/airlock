@@ -19,7 +19,7 @@ def _timeout_output(value: str | bytes | None) -> str:
 class ProviderError(RuntimeError):
     def __init__(self, message: str, evidence: dict[str, object] | None = None) -> None:
         super().__init__(message)
-        self.evidence = evidence or {"error": message}
+        self.evidence = {"error": message} if evidence is None else evidence
 
 
 class AgentAdapter(ABC):

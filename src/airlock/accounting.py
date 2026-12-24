@@ -4,6 +4,19 @@ from __future__ import annotations
 from .inventory import strict_json
 
 
+def _call_details(response):
+    # A guard failure may wrap a failed provider response. Never let an
+    # outer record turn an uncertain write into a confirmed outcome.
+    data, unknown = response, not response
+    while isinstance(data, dict):
+        unknown |= (data.get("outcome_unknown") is True or data.get("timed_out") is True
+                    or data.get("error") in ("timeout", "outcome_unknown"))
+        if "value" not in data and "evidence" not in data:
+            return data, unknown
+        data = data.get("value", data.get("evidence"))
+    return {}, unknown
+
+
 def metrics(run):
     log = run.records
     times = run.conn.execute("SELECT MIN(created),MAX(created) FROM log").fetchone()
@@ -14,8 +27,7 @@ def metrics(run):
     calls = []
     for key in dispatches:
         response = log.get(key + "/response", {})
-        data = response.get("value", response.get("evidence", {}))
-        data = data.get("evidence", data)
+        data, unknown = _call_details(response)
         usage = cost = None
         try:
             envelope = strict_json(data.get("output", ""))
@@ -26,7 +38,7 @@ def metrics(run):
             usage = cost = None
         calls.append({"key": key, "duration_seconds": data.get("duration_seconds"),
                       "usage": usage, "cost_usd": cost, "error": response.get("error"),
-                      "outcome_unknown": not response})
+                      "outcome_unknown": unknown})
     return {"dispatch_intents": len(calls), "calls": calls, "reused": reused, "units": total,
             "reuse_fraction": reused / total if total else None,
             "first_record": times[0], "last_record": times[1], "elapsed_seconds": times[1] - times[0]}

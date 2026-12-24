@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -147,6 +148,37 @@ def ordered(units):
     return tuple(result)
 
 
+def _blobs(root, ids):
+    """Read the exact baseline and index versions in a single Git process."""
+    ordered_ids = sorted(ids)
+    result = subprocess.run(["git", "cat-file", "--batch"], cwd=root, capture_output=True,
+                            input=b"".join(oid.encode("ascii") + b"\n" for oid in ordered_ids))
+    require(result.returncode == 0, "cannot read inventory")
+    stream = io.BytesIO(result.stdout)
+    values = {}
+    for oid in ordered_ids:
+        header = stream.readline().split()
+        require(len(header) == 3 and header[:2] == [oid.encode(), b"blob"], "unexpected Git object")
+        size = int(header[2])
+        values[oid] = stream.read(size)
+        require(len(values[oid]) == size and stream.read(1) == b"\n", "incomplete Git object")
+    require(not stream.read(), "unexpected inventory data")
+    return values
+
+
+def _check_modes(root, index, dirty):
+    # core.fileMode=false can hide even an unplanned chmod from every diff.
+    # Dirty planned files are read with their actual mode by _regular.
+    for name, (mode, _) in index.items():
+        if mode in ("100644", "100755") and name not in dirty:
+            try:
+                actual = (root / name).lstat().st_mode
+            except FileNotFoundError:
+                raise ValueError("missing indexed file: " + name) from None
+            require(stat.S_ISREG(actual) and bool(actual & stat.S_IXUSR) == (mode == "100755"),
+                    "index and worktree mode disagree: " + name)
+
+
 def freeze(workspace, plan, *, previous_additions=None):
     units = {u["id"]: u for u in validate_plan(plan)}
     order = ordered(units)
@@ -154,35 +186,41 @@ def freeze(workspace, plan, *, previous_additions=None):
     base = plan["base"]
     require(_git(root, "cat-file", "-t", base).strip() == b"commit", "base must be a commit")
     start = workspace.revision_identity(), workspace.snapshot().fingerprint
-    require(not _git(root, "ls-files", "-u"), "unmerged index")
     paths = {p for u in units.values() for p in u["paths"]}
     require(not previous_additions or previous_additions.keys() <= paths,
             "previous addition omitted from the reviewed scope")
-    require(all(not (item[:1].islower() or item.startswith(b"S "))
-                for item in _git(root, "ls-files", "-v", "-z").split(b"\0") if item),
-            "hidden index entries require reconciliation")
     tracked = set(workspace._git_paths(root, "diff", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
                                         "--name-only", "-z", base, "--"))
-    untracked = set(workspace._git_paths(root, "ls-files", "-z", "--others", "--exclude-standard"))
-    staged = set(workspace._git_paths(root, "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD"))
-    dirty = set(workspace._git_paths(root, "diff", "--no-renames", "--name-only", "-z"))
-    deleted = workspace._git_paths(root, "diff", "--cached", "--no-renames", "--diff-filter=D",
-                                   "--name-only", "-z", "HEAD", "--")
-    require(not staged & dirty and not any(os.path.lexists(root / p) for p in deleted),
-            "partially staged files must be reconciled")
-    # Treat an index version as distinct until both bytes and mode agree
-    # with the worktree. Git can suppress mode changes and normalize content.
-    index_bytes = _git(root, "ls-files", "--stage", "-z")
+    staged, dirty, untracked = set(), set(), set()
+    for item in _git(root, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+                     "--ignore-submodules=none").split(b"\0"):
+        if not item:
+            continue
+        flags, path = item[:2], item[3:].decode()
+        if flags == b"??":
+            if not path.startswith(".airlock/runs/"):
+                untracked.add(path)
+            continue
+        if flags[:1] != b" ":
+            staged.add(path)
+        if flags[1:] != b" ":
+            dirty.add(path)
+        require(flags[:1] != b"D" or not os.path.lexists(root / path),
+                "partially staged files must be reconciled")
+    index_bytes = _git(root, "ls-files", "-v", "--stage", "-z")
     index = {}
     for entry in index_bytes.split(b"\0"):
         if entry:
             meta, name = entry.split(b"\t", 1)
-            mode, oid, stage = meta.decode().split()
+            flag, mode, oid, stage = meta.decode().split()
             require(stage == "0", "unmerged index")
+            require(flag == "H", "hidden index entries require reconciliation")
             index[name.decode()] = (mode, oid)
+    require(not staged & dirty, "partially staged files must be reconciled")
+    _check_modes(root, index, dirty)
     changed = tracked | untracked | staged | dirty
     require(changed <= paths, "missing changes: " + repr(sorted(changed - paths)))
-    require(not _git(root, "ls-files", "-z", "--", ".airlock/runs"), "tracked run artifacts")
+    require(not any(p == ".airlock/runs" or p.startswith(".airlock/runs/") for p in index), "tracked run artifacts")
     entries = {}
     for line in _git(root, "ls-tree", "-rz", base).split(b"\0"):
         if line:
@@ -190,13 +228,15 @@ def freeze(workspace, plan, *, previous_additions=None):
             mode, kind, oid = meta.decode().split()
             entries[raw.decode()] = (mode, kind, oid)
     require(not any(p.startswith(".airlock/runs/") for p in entries), "baseline contains run artifacts")
+    blobs = _blobs(root, {entries[p][2] for p in paths & entries.keys() if entries[p][1] == "blob"}
+                   | {index[p][1] for p in (paths & index.keys()) - dirty})
     evidence, additions = {}, {}
     for path in sorted(paths):
         before = None
         if path in entries:
             mode, kind, oid = entries[path]
             require(kind == "blob" and mode in {"100644", "100755"}, "unsupported base object")
-            before = {"mode": mode, "text": _git(root, "cat-file", "blob", oid).decode()}
+            before = {"mode": mode, "text": blobs[oid].decode()}
         after = _regular(root, path)
         if path not in index and after is not None:
             require(before is None and path in untracked,
@@ -204,7 +244,7 @@ def freeze(workspace, plan, *, previous_additions=None):
         if path in index and path not in dirty:
             mode, oid = index[path]
             require(after and after["mode"] == mode
-                    and after["text"].encode() == _git(root, "cat-file", "blob", oid),
+                    and after["text"].encode() == blobs[oid],
                     "index and worktree disagree: " + path)
         if before is None:
             if after is None:
@@ -219,7 +259,8 @@ def freeze(workspace, plan, *, previous_additions=None):
     gate = load_test_gate(root)
     require(gate is not None, "planned review requires a configured test gate")
     end = workspace.revision_identity(), workspace.snapshot().fingerprint
-    require(start == end and index_bytes == _git(root, "ls-files", "--stage", "-z"),
+    _check_modes(root, index, dirty)
+    require(start == end and index_bytes == _git(root, "ls-files", "-v", "--stage", "-z"),
             "candidate or index changed while freezing")
     identity = {"root": str(root), "base": base, "revision": start[0], "workspace": start[1],
                 "index": {p: list(index[p]) for p in sorted(paths & index.keys())},

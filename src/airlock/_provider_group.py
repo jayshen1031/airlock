@@ -22,7 +22,9 @@ def main():
             monitor.register(controller, selectors.EVENT_READ)
             if monitor.select(0) or time.monotonic() >= deadline:
                 return
-            provider = subprocess.Popen(sys.argv[4:], close_fds=True)
+            executable, descriptor = sys.argv[4], int(sys.argv[5])
+            provider = subprocess.Popen(sys.argv[6:], executable=executable or None,
+                                        pass_fds=(descriptor,) if descriptor >= 0 else ())
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or monitor.select(0):

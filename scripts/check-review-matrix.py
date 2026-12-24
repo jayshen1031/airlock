@@ -1,4 +1,4 @@
-"""Reconcile all three #40 reports against an actual synthetic pytest JUnit run."""
+"""Reconcile all four #40 reports against an actual synthetic pytest JUnit run."""
 from __future__ import annotations
 
 import sys
@@ -44,6 +44,16 @@ REPORTS = {
         ("DWA", "invalid_serialization"),
         ("A", "coverage_evidence"),
     ]),
+    "50419ac": ("test_review_acceptance", [
+        ("DA", "closed_diagnostic"),
+        ("DWA", "capture_failure"),
+        ("DA", "unlisted_mode"),
+        ("DW", "writer_launch_identity"),
+        ("DWA", "gate_lifecycle"),
+        ("DW", "reopen_invalid_record"),
+        ("W", "unknown_metrics"),
+        ("DWA", "real_cli"),
+    ]),
 }
 
 
@@ -52,6 +62,7 @@ REPORTS = {
 EXPECTED = {
     "52d6cc2": (1, 5, 2, 1, 2, 1, 1, 1, 1, 1),
     "da9c088": (1, 6, 1, 9, 2, 1, 2, 1, 1, 5),
+    "50419ac": (14, 4, 2, 2, 2, 1, 4, 4),
     "11122f5": (6, 7, 1, 2, 1, 1, 4, 2, 1),
 }
 
@@ -74,7 +85,7 @@ def check(path):
                 counts.update(axes)
             print(label, axes, key, len(matches), "pass" if valid else "incomplete")
     total = sum(len(checks) for _, checks in REPORTS.values())
-    if failed or total != 29:
+    if failed or total != 37:
         raise SystemExit(f"Incomplete matrix ({total} rows): {failed}")
     print(f"{total} findings reconciled. Dispatch {counts['D']}, writes {counts['W']}, approval {counts['A']}.")
 

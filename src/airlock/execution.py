@@ -1,18 +1,14 @@
 """Durable invocation shared by planned reviews, tests, and explicit writes."""
 from __future__ import annotations
 
-import os
-import signal
 import subprocess
 import time
-import sys
 import tempfile
-from contextlib import ExitStack
-from pathlib import Path
 
 from .adapters.base import ProviderError
-from .inventory import digest, require
-from .journal import Halt, commit, restore
+from .inventory import digest
+from .owned_process import owned_process
+from .journal import Halt, InvalidRecord, commit, restore
 from .provider_errors import ProviderErrorKind, classify_provider_error
 
 
@@ -42,7 +38,13 @@ def execute(run, key, request, call, guard, *, retry=False, sleep=time.sleep):
             except (ValueError, RuntimeError, OSError, Halt):
                 outcome = {"error": "workspace_or_binding_changed", "retryable": False,
                            "evidence": outcome}
-            run.put(attempt + "/response", outcome)
+            try:
+                outcome = run.put(attempt + "/response", outcome)
+            except InvalidRecord:
+                outcome = run.put(attempt + "/response", {
+                    "error": "invalid_call_evidence", "retryable": False,
+                    "evidence": {"outcome_unknown": True},
+                })
             commit(run, attempt, intent, outcome)
         if "value" in outcome:
             return outcome["value"]
@@ -51,37 +53,24 @@ def execute(run, key, request, call, guard, *, retry=False, sleep=time.sleep):
         previous = digest(outcome)
 
 
-def run_child(run, attempt, request, command):
+def run_child(run, attempt, request, command, *, launch=None):
     """Own one child process group. An external cancel never acts on a persisted PID."""
     started = time.monotonic()
     run.check()
     deadline = started + request.timeout_seconds
-    with ExitStack() as stack:
-        channel = stack.enter_context(tempfile.TemporaryFile())
-        # Present the entire UTF-8 input at offset zero. Neither polling nor a
-        # slow reader can interrupt or restart the transfer after a pipe fills.
-        prompt = stack.enter_context(tempfile.TemporaryFile())
+    with tempfile.TemporaryFile() as prompt:
+        # Complete UTF-8 input, independent of polling or a slow reader.
         prompt.write(request.prompt.encode("utf-8"))
         prompt.seek(0)
-        reader, writer = os.pipe()
-        stack.callback(os.close, reader)
-        live = stack.enter_context(os.fdopen(writer, "wb"))
-        owner = [sys.executable, "-I", "-S", str(Path(__file__).with_name("_provider_group.py").resolve()),
-                 str(channel.fileno()), str(reader), str(deadline), *command]
         run.check()
-        with subprocess.Popen(owner, cwd=request.cwd, start_new_session=True, stdin=prompt,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              pass_fds=(channel.fileno(), reader)) as child:
-            out, err, timed_out = _communicate(run, attempt, command, child, deadline, live)
-        run.check()
-        channel.seek(0)
-        status = channel.read().split()
-        complete = child.returncode == -signal.SIGKILL and len(status) == 2
-        pid, exit_code = map(int, status) if complete else (None, None)
-        timed_out = timed_out or (not complete and time.monotonic() >= deadline)
+        with owned_process(command, request.cwd, deadline, stdin=prompt, launch=launch) as owner:
+            out, err, timed_out = _communicate(run, attempt, command, owner.process, deadline, owner.live)
+            run.check()
+            pid, exit_code, expired = owner.status()
+            timed_out = timed_out or expired
     evidence = {"command": command, "pid": pid, "exit_code": exit_code,
                 "duration_seconds": time.monotonic() - started, "timed_out": timed_out,
-                "outcome_unknown": not complete,
+                "outcome_unknown": exit_code is None or timed_out,
                 "output": out.decode(errors="replace"), "stderr": err.decode(errors="replace")}
     if timed_out or exit_code != 0:
         raise ProviderError("provider failed", evidence)
@@ -116,14 +105,3 @@ def _communicate(run, attempt, command, child, deadline, live):
                 continue
     finally:
         live.close()
-        if child.returncode is None:
-            try:
-                child.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                # A stalled owner cannot observe EOF. Its unreaped PID still
-                # reserves the session, so it is safe to stop this group.
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                child.wait()

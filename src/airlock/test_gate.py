@@ -9,9 +9,12 @@ import subprocess
 import threading
 import time
 import tomllib
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
+
+from .owned_process import owned_process
 
 
 CONFIG_PATH = Path(".airlock/config.toml")
@@ -119,7 +122,7 @@ def load_test_gate(repository: Path) -> TestGateConfig | None:
     return TestGateConfig(tuple(command), float(timeout))
 
 
-def _drain_stream(stream: TextIO, capture: list[str], stats: dict[str, int]) -> None:
+def _drain_stream(stream: TextIO, capture: list[str], stats: dict[str, Any]) -> None:
     captured = 0
     total = 0
     try:
@@ -130,13 +133,14 @@ def _drain_stream(stream: TextIO, capture: list[str], stats: dict[str, int]) -> 
                 kept = chunk[:remaining]
                 capture.append(kept)
                 captured += len(kept)
-    except (OSError, ValueError):
-        pass
+        stats["complete"] = True
+    except (OSError, ValueError) as exc:
+        stats["error"] = f"test output capture failed ({type(exc).__name__})"
     finally:
         stats["total"] = total
 
 
-def _captured_output(capture: list[str], stats: dict[str, int]) -> tuple[str, bool]:
+def _captured_output(capture: list[str], stats: dict[str, Any]) -> tuple[str, bool]:
     value = "".join(capture)
     if stats.get("total", len(value)) <= MAX_CAPTURE_CHARS:
         return value, False
@@ -175,32 +179,30 @@ def _stop_process(process: subprocess.Popen[str]) -> None:
         process.wait()
 
 
-def run_test_gate(repository: Path, config: TestGateConfig) -> TestResult:
+def run_test_gate(repository: Path, config: TestGateConfig, *, check=None) -> TestResult:
     started = time.monotonic()
-    try:
-        process = subprocess.Popen(
-            config.command,
-            cwd=repository,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            start_new_session=os.name == "posix",
-        )
-    except (OSError, ValueError) as exc:
-        return TestResult(
-            command=config.command,
-            exit_code=None,
-            duration_seconds=time.monotonic() - started,
-            stdout="",
-            stderr="",
-            error=str(exc),
-        )
+    deadline = started + config.timeout_seconds
+    with ExitStack() as stack:
+        owner = None
+        try:
+            if os.name == "posix":
+                owner = stack.enter_context(owned_process(
+                    config.command, repository, deadline, text=True, errors="replace"))
+                process = owner.process
+            else:
+                process = subprocess.Popen(config.command, cwd=repository, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, text=True, errors="replace")
+        except (OSError, ValueError) as exc:
+            return TestResult(config.command, None, time.monotonic() - started, "", "", error=str(exc))
+        return _capture(config, process, owner, started, deadline, check)
+
+
+def _capture(config, process, owner, started, deadline, check):
     assert process.stdout is not None and process.stderr is not None
     stdout_capture: list[str] = []
     stderr_capture: list[str] = []
-    stdout_stats: dict[str, int] = {}
-    stderr_stats: dict[str, int] = {}
+    stdout_stats: dict[str, Any] = {}
+    stderr_stats: dict[str, Any] = {}
     readers = (
         threading.Thread(
             target=_drain_stream,
@@ -216,15 +218,29 @@ def run_test_gate(repository: Path, config: TestGateConfig) -> TestResult:
     for reader in readers:
         reader.start()
     timed_out = False
-    try:
-        process.wait(timeout=config.timeout_seconds)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _stop_process(process)
-    else:
-        if os.name == "posix":
-            _stop_process(process)
     capture_error = None
+    while True:
+        if check:
+            check()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            if owner:
+                owner.stop()
+            else:
+                _stop_process(process)
+            break
+        try:
+            process.wait(timeout=min(remaining, .1))
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    exit_code = process.returncode
+    if owner:
+        _, exit_code, expired = owner.status()
+        timed_out = timed_out or expired
+        if exit_code is None and not timed_out:
+            capture_error = "test owner produced no completion evidence"
     streams = (process.stdout, process.stderr)
     for reader in readers:
         reader.join(timeout=TERMINATION_GRACE_SECONDS)
@@ -232,16 +248,21 @@ def run_test_gate(repository: Path, config: TestGateConfig) -> TestResult:
         _stop_process(process)
         for reader in readers:
             reader.join(timeout=TERMINATION_GRACE_SECONDS)
-    for reader, stream in zip(readers, streams, strict=True):
+    for reader, stream, stats in zip(readers, streams, (stdout_stats, stderr_stats), strict=True):
         if reader.is_alive():
             capture_error = "test process left an output pipe open after termination"
         else:
-            stream.close()
+            if not stats.get("complete"):
+                capture_error = stats.get("error", "test output capture incomplete")
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                capture_error = "test output stream close failed"
     stdout, stdout_truncated = _captured_output(stdout_capture, stdout_stats)
     stderr, stderr_truncated = _captured_output(stderr_capture, stderr_stats)
     return TestResult(
         command=config.command,
-        exit_code=process.returncode,
+        exit_code=exit_code,
         duration_seconds=time.monotonic() - started,
         stdout=stdout,
         stderr=stderr,

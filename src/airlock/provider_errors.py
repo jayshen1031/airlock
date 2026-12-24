@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from enum import Enum
 
@@ -44,6 +45,31 @@ def _signal(text):
     return None
 
 
+_FLAGS = {"timed_out": "timeout", "canceled": "canceled", "mutated": "workspace_mutation",
+          "outcome_unknown": "outcome_unknown", "invalid_encoding": "invalid_output"}
+_TEXT = {"category", "error", "stderr", "output"}
+_FIELDS = _FLAGS.keys() | _TEXT | {"command", "pid", "exit_code", "http_status", "duration_seconds"}
+
+
+def _supported(evidence):
+    if type(evidence) is not dict or not evidence or not evidence.keys() <= _FIELDS:
+        return False
+    if any(type(evidence[k]) is not bool for k in _FLAGS.keys() & evidence.keys()):
+        return False
+    if any(type(evidence[k]) is not str for k in _TEXT & evidence.keys()):
+        return False
+    if "command" in evidence:
+        argv = evidence["command"]
+        if type(argv) is not list or not argv or not all(
+                type(part) is str and part and "\0" not in part for part in argv):
+            return False
+    if "pid" in evidence and (type(evidence["pid"]) is not int or evidence["pid"] <= 0):
+        return False
+    elapsed = evidence.get("duration_seconds", 0)
+    return (type(elapsed) in (int, float) and elapsed >= 0
+            and (type(elapsed) is int or math.isfinite(elapsed)))
+
+
 def classify_provider_error(error: BaseException) -> tuple[ProviderErrorKind, str]:
     from airlock.adapters.base import ProviderError
 
@@ -52,10 +78,13 @@ def classify_provider_error(error: BaseException) -> tuple[ProviderErrorKind, st
     if not isinstance(error, ProviderError):
         return unknown
     evidence = error.evidence
-    for key, label in (("timed_out", "timeout"), ("canceled", "canceled"),
-                       ("mutated", "workspace_mutation"), ("outcome_unknown", "outcome_unknown")):
+    if type(evidence) is not dict:
+        return unknown
+    for key, label in _FLAGS.items():
         if evidence.get(key) is True:
             return permanent, label
+    if not _supported(evidence):
+        return unknown
     kind = evidence.get("category")
     if kind is not None and kind not in ("transport", "http"):
         return permanent, kind if isinstance(kind, str) and kind in dict(_DENIALS) else "unclassified"
@@ -89,7 +118,7 @@ def classify_provider_error(error: BaseException) -> tuple[ProviderErrorKind, st
     # Strip only the known adapter prefix, leaving every diagnostic subject
     # to the same full-message check. Never scan argv or the task body.
     command = evidence.get("command")
-    prefix = f"{command[0]} exited with {code}: " if isinstance(command, (list, tuple)) and command else ""
+    prefix = f"{command[0]} exited with {code}: " if command and code else ""
     messages = set()
     for field in (str(error), evidence.get("stderr", ""), evidence.get("error", "")):
         if not isinstance(field, str):
@@ -105,4 +134,7 @@ def classify_provider_error(error: BaseException) -> tuple[ProviderErrorKind, st
         signals.add(f"http_{status}")
     if len(signals) != 1 or None in signals:
         return unknown
-    return ProviderErrorKind.TRANSIENT, signals.pop()
+    signal = signals.pop()
+    if kind is not None and kind != ("http" if signal.startswith("http_") else "transport"):
+        return unknown
+    return ProviderErrorKind.TRANSIENT, signal

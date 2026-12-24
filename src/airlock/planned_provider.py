@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import sys
+from contextlib import contextmanager
 import re
 import shutil
 import subprocess
@@ -13,6 +16,32 @@ from .execution import run_child
 from .inventory import encode, require, strict_json
 from .models import AgentMode, AgentRequest
 from .repair import _artifact_fingerprint
+
+
+@contextmanager
+def _verified_launch(path, sha):
+    # Isolate the checked bytes from both replacement and in-place updates
+    # of the installed provider between authorization and exec.
+    with TemporaryDirectory(prefix="airlock-exec-") as folder:
+        directory = Path(folder).resolve()
+        snapshot = directory / path.name
+        with path.open("rb") as source, snapshot.open("xb") as target:
+            shutil.copyfileobj(source, target)
+        snapshot.chmod(0o500)
+        with snapshot.open("rb") as stream:
+            require(hashlib.file_digest(stream, "sha256").hexdigest() == sha, "provider binary changed")
+            stream.seek(0)
+            if sys.platform == "linux":
+                snapshot.unlink()
+                yield f"/proc/self/fd/{stream.fileno()}", stream.fileno()
+            else:
+                # Darwin cannot exec /dev/fd. Only the trusted host account
+                # can change permissions on this private read-only directory.
+                directory.chmod(0o500)
+                try:
+                    yield str(snapshot), -1
+                finally:
+                    directory.chmod(0o700)
 
 
 class LocalProvider:
@@ -48,7 +77,8 @@ class LocalProvider:
         if self.model:
             index = -1 if command[-1] == "-" else len(command)
             command[index:index] = ["--model", self.model]
-        return run_child(run, key, request, command)
+        with _verified_launch(path, self._sha) as launch:
+            return run_child(run, key, request, command, launch=launch)
 
 
 def read_packet(run, key, provider, prompt, schema, timeout, attachment):
