@@ -84,7 +84,7 @@ def _previous(root, reuse, plan, runtime):
 
 
 def _runtime(root, reviewers, writer):
-    return {"root": str(root), "protocol": 2,
+    return {"root": str(root), "protocol": 3,
             "reviewers": {k: v.identity() for k, v in reviewers.items()},
             "writer": writer.identity() if writer else None}
 

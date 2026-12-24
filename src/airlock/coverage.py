@@ -1,6 +1,8 @@
 """Reconcile exact reviewer obligations independently of dispatch order."""
 from __future__ import annotations
 
+import math
+
 from airlock.inventory import digest, require
 from airlock.models import ReviewResult, Verdict
 
@@ -17,6 +19,18 @@ def disposition(value):
 
 def verify_coverage(scope, plan, receipts, test):
     require(digest(plan) == scope.identity["plan"], "plan drift")
+    fields = {"command", "exit_code", "duration_seconds", "passed", "timed_out", "error",
+              "stdout", "stderr", "output_truncated"}
+    require(type(test) is dict and set(test) == fields, "incomplete test receipt")
+    elapsed = test["duration_seconds"]
+    require(type(elapsed) in (int, float) and elapsed >= 0
+            and (type(elapsed) is int or math.isfinite(elapsed))
+            and all(type(test[k]) is str for k in ("stdout", "stderr"))
+            and test["command"] == list(scope.test.command)
+            and test["output_truncated"] is False and test["passed"] is True
+            and type(test["exit_code"]) is int and test["exit_code"] == 0
+            and test["timed_out"] is False and test["error"] is None,
+            "required test evidence is invalid or not passing")
     required = {(r, u["id"]): obligations(u) for r in plan["reviewers"] for u in plan["units"]}
     seen = {}
     failures = []
@@ -35,9 +49,6 @@ def verify_coverage(scope, plan, receipts, test):
         if any(f"{kind}/{i}" not in checked for i in names):
             failures.append(kind)
     require(not failures, "missing coverage: " + repr(failures))
-    require(not test.get("output_truncated") and test["passed"] is True and test["exit_code"] == 0 and not test["timed_out"]
-            and test["error"] is None and list(scope.test.command) == test["command"],
-            "required tests did not pass")
     return {"candidate": scope.candidate, "test": digest(test), "status": "checked",
             "required": sorted([r, k] for r, k in required), "checked": sorted(checked),
             "dispositions": [seen[pair] for pair in sorted(seen)]}

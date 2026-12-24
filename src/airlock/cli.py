@@ -94,6 +94,10 @@ def main(argv: list[str] | None = None) -> int:
             cancel(args.cwd, args.run)
             print("Cancellation requested")
             return 0
+        recovery = next((run_id for run_id in (args.resume, args.replay, args.reuse)
+                         if run_id is not None), None)
+        if recovery is not None and (not args.plan or not recovery.strip()):
+            parser.error("recovery requires --plan and a nonempty run identity")
         if args.plan:
             if args.reviewer or args.task is not None:
                 parser.error("--plan supplies reviewer profiles and task")
@@ -109,8 +113,6 @@ def main(argv: list[str] | None = None) -> int:
             )
             if args.replay:
                 print("Verified historical receipt (no new approval)")
-        elif args.resume or args.replay or args.reuse:
-            parser.error("recovery requires --plan")
         elif not args.reviewer or (args.command == "repair" and args.task is None):
             parser.error("missing --reviewer or repair --task")
         elif args.command == "review":

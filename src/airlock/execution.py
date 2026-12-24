@@ -7,6 +7,7 @@ import subprocess
 import time
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 from .adapters.base import ProviderError
@@ -54,18 +55,30 @@ def run_child(run, attempt, request, command):
     """Own one child process group. An external cancel never acts on a persisted PID."""
     started = time.monotonic()
     run.check()
-    with tempfile.TemporaryFile() as channel:
+    deadline = started + request.timeout_seconds
+    with ExitStack() as stack:
+        channel = stack.enter_context(tempfile.TemporaryFile())
+        # Present the entire UTF-8 input at offset zero. Neither polling nor a
+        # slow reader can interrupt or restart the transfer after a pipe fills.
+        prompt = stack.enter_context(tempfile.TemporaryFile())
+        prompt.write(request.prompt.encode("utf-8"))
+        prompt.seek(0)
+        reader, writer = os.pipe()
+        stack.callback(os.close, reader)
+        live = stack.enter_context(os.fdopen(writer, "wb"))
         owner = [sys.executable, "-I", "-S", str(Path(__file__).with_name("_provider_group.py").resolve()),
-                 str(channel.fileno()), *command]
-        with subprocess.Popen(owner, cwd=request.cwd, start_new_session=True, stdin=subprocess.PIPE,
+                 str(channel.fileno()), str(reader), str(deadline), *command]
+        run.check()
+        with subprocess.Popen(owner, cwd=request.cwd, start_new_session=True, stdin=prompt,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              pass_fds=(channel.fileno(),)) as child:
-            out, err, timed_out = _communicate(run, attempt, request, command, child, started)
+                              pass_fds=(channel.fileno(), reader)) as child:
+            out, err, timed_out = _communicate(run, attempt, command, child, deadline, live)
         run.check()
         channel.seek(0)
         status = channel.read().split()
         complete = child.returncode == -signal.SIGKILL and len(status) == 2
         pid, exit_code = map(int, status) if complete else (None, None)
+        timed_out = timed_out or (not complete and time.monotonic() >= deadline)
     evidence = {"command": command, "pid": pid, "exit_code": exit_code,
                 "duration_seconds": time.monotonic() - started, "timed_out": timed_out,
                 "outcome_unknown": not complete,
@@ -80,33 +93,37 @@ def run_child(run, attempt, request, command):
     return evidence
 
 
-def _communicate(run, attempt, request, command, child, started):
-    timed_out = False
+def _communicate(run, attempt, command, child, deadline, live):
+    # Closing the control channel requests cleanup from the session leader.
+    # Only that leader signals its group, including at the shared deadline.
     try:
         run.put(attempt + "/child", {"pid": child.pid, "command": command,
                                      "owner": run.token, "started": time.time()})
-        data = request.prompt.encode()
         while True:
             run.check()
-            remaining = request.timeout_seconds - (time.monotonic() - started)
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
-                timed_out = True
-                os.killpg(child.pid, signal.SIGKILL)
-                out, err = child.communicate()
-                break
+                live.close()
+                try:
+                    out, err = child.communicate(timeout=1)
+                except subprocess.TimeoutExpired as exc:
+                    out, err = exc.output or b"", exc.stderr or b""
+                return out, err, True
             try:
-                out, err = child.communicate(data, timeout=min(remaining, 0.2))
-                break
+                out, err = child.communicate(timeout=min(remaining, 0.2))
+                return out, err, False
             except subprocess.TimeoutExpired:
-                data = None
+                continue
     finally:
-        # Do not reap the session leader before signaling. While our own child
-        # is unreaped its PID cannot be recycled, even if a launcher exited
-        # and only a descendant is keeping the output pipe open.
+        live.close()
         if child.returncode is None:
             try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            child.wait()
-    return out, err, timed_out
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                # A stalled owner cannot observe EOF. Its unreaped PID still
+                # reserves the session, so it is safe to stop this group.
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()

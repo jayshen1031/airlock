@@ -22,8 +22,8 @@ def metrics(run):
             if isinstance(envelope, dict) and "structured_output" in envelope:
                 usage = envelope.get("usage")
                 cost = envelope.get("total_cost_usd")
-        except ValueError:
-            pass
+        except (TypeError, ValueError, RecursionError, OverflowError):
+            usage = cost = None
         calls.append({"key": key, "duration_seconds": data.get("duration_seconds"),
                       "usage": usage, "cost_usd": cost, "error": response.get("error"),
                       "outcome_unknown": not response})

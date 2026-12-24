@@ -89,23 +89,31 @@ writes. Legacy runs stay readable as historical artifacts and cannot resume.
 
 ## Acceptance checks
 
-The two review rounds on 52d6cc2 and da9c088 share the following contracts.
-See [the first regressions](../tests/test_planned_boundaries.py) and
-[the cross-path cases](../tests/test_review_contracts.py). Numbers refer to
-the order in each independent report.
+The [acceptance matrix](../scripts/check-review-matrix.py) links the three
+independent reports to synthetic checks. D measures dispatch, W covers
+write behavior, and A checks whether a result can permit approval. One
+finding can exercise several controls. Numbers follow each report in order.
 
-| Contract | First round | Second round | Required behavior |
-| --- | --- | --- | --- |
-| Evidence identity | 1, 3, 8 | 1, 6, 7, 8, 9 | Preserve vetoes across versions. Compare staged modes and bytes with disk. Account for removed additions. Revalidate the original authorization path and use the recorded executable. |
-| Execution | 2, 4, 6, 7, 9, 10 | 2, 3, 5 | Treat contradictory diagnostics and signal exits as terminal. Supply bounded test evidence. Keep process group ownership through cleanup. Preserve legacy imports and nested cancellation. |
-| Decisions | 5 | 4, 10 | Accept exactly one complete decision. Invalid outputs produce an auditable blocked verdict, including on resume and replay. |
+| Contract | [52d6cc2](../tests/test_planned_boundaries.py) | [da9c088](../tests/test_review_contracts.py) | [11122f5](../tests/test_review_matrix.py) | Required behavior |
+| --- | --- | --- | --- | --- |
+| Evidence identity | 1, 3, 8 | 1, 6, 7, 8, 9 | 4, 5 | Check the baseline, index, visible inventory and worktree. Compare vetoes by current contents and modes, keeping removal provenance separately. Revalidate authorization and the selected executable. |
+| Execution | 2, 4, 6, 7, 9, 10 | 2, 3, 5 | 1, 2, 3, 6 | No fallback from recovery to repair. Require concordant retry evidence. Deliver complete input and stop the provider group on controller loss or timeout. |
+| Decisions | 5 | 4, 10 | 7, 8, 9 | Require one complete decision and a complete typed test receipt. Invalid model output must remain blocked through recovery and replay. |
 
-Plan files remain v1. The journal protocol is v2. Pre-release v1 journals
-lack complete rejection history and remain historical only. Reopening a
-v2 run requires the same supplied and resolved plan paths. The provider
-group owner runs in its own POSIX session. Cleanup covers the process group
-it created. Providers that detach into another session require external
-isolation.
+CI checks the same JUnit evidence produced by the test command. Missing,
+skipped, duplicate or failing mapped cases stop reconciliation. Run locally
+with `python -m pytest -q --junitxml=report.xml` and
+`python scripts/check-review-matrix.py report.xml`. Keep reports outside
+any candidate you intend to review.
+
+Plan files remain v1. Journal v3 distinguishes the reviewed contents from
+removal proofs. Pre-release v1 and v2 journals remain historical only.
+Reopening a v3 run requires the same supplied and resolved plan paths.
+Evidence must round-trip through finite UTF-8 JSON with at most 128 levels
+of nesting. A private temporary input file supplies the complete prompt.
+The provider group owner watches a controller-only pipe and an independent
+deadline in its own POSIX session. Cleanup covers that group. Providers
+that detach into a separate session require external isolation.
 
 ## Integration and limits
 

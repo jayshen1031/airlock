@@ -1,4 +1,4 @@
-"""Only explicit provider failures can authorize a bounded transport retry."""
+"""Only concordant, complete provider failures authorize a bounded retry."""
 from __future__ import annotations
 
 import json
@@ -19,56 +19,55 @@ _DENIALS = (
     ("timeout", r"timed out|timeout"),
     ("canceled", r"cancel(?:l)?ed"),
 )
-_STATUS = re.compile(r"(?:http(?:/\d(?:\.\d)?)?|(?:response )?status(?: code)?)\s*[:=]?\s*(\d{3})\b", re.I)
-_CONNECTION = re.compile(
-    r"(?:connection (?:aborted|closed|interrupted|refused|reset|terminated)|"
-    r"broken pipe|stream disconnected|remote end closed|server disconnected|"
-    r"network connection was lost)\b", re.I,
+_HTTP = re.compile(
+    r"(?:http(?:/\d(?:\.\d)?)?|(?:response )?status(?: code)?)\s*[:=]?\s*"
+    r"(\d{3})(?:\s*:?\s+([a-z ]+))?", re.I,
 )
+_REASONS = {429: "too many requests", 502: "bad gateway", 503: "service unavailable"}
+_CONNECTION = re.compile(
+    r"connection (?:aborted|closed|interrupted|refused|reset(?: by peer)?|terminated)|"
+    r"broken pipe(?: while reading response)?|stream disconnected|remote end closed|"
+    r"server disconnected|network connection was lost", re.I,
+)
+
+
+def _signal(text):
+    """Consume the entire diagnostic. An unexplained suffix vetoes retries."""
+    diagnostic = text.removeprefix("ERROR:").strip()
+    if _CONNECTION.fullmatch(diagnostic):
+        return "connection_interrupted"
+    match = _HTTP.fullmatch(diagnostic)
+    if match:
+        status = int(match[1])
+        if status in _REASONS and (not match[2] or match[2].lower() == _REASONS[status]):
+            return f"http_{status}"
+    return None
 
 
 def classify_provider_error(error: BaseException) -> tuple[ProviderErrorKind, str]:
     from airlock.adapters.base import ProviderError
 
     permanent = ProviderErrorKind.PERMANENT
+    unknown = permanent, "unclassified"
     if not isinstance(error, ProviderError):
-        return permanent, "unclassified"
+        return unknown
     evidence = error.evidence
     for key, label in (("timed_out", "timeout"), ("canceled", "canceled"),
-                       ("mutated", "workspace_mutation")):
+                       ("mutated", "workspace_mutation"), ("outcome_unknown", "outcome_unknown")):
         if evidence.get(key) is True:
             return permanent, label
-    # Never scan arbitrary stdout, task bodies or echoed commands for retry signals.
-    # A CLI diagnostic can end in counters or hooks after its final ERROR line.
-    stderr = str(evidence.get("stderr", ""))
-    diagnostics = [m.strip() for m in re.findall(r"^ERROR:\s*(.+)$", stderr, re.M)]
-    if diagnostics:
-        detail = "\n".join(diagnostics)
-    elif stderr:
-        detail = stderr.strip() if len(stderr.strip().splitlines()) == 1 else ""
-    else:
-        detail = str(error).strip() if not evidence.get("output") else ""
     kind = evidence.get("category")
     if kind is not None and kind not in ("transport", "http"):
-        return permanent, kind if kind in dict(_DENIALS) else "unclassified"
-    # Contradictory diagnostics can veto a retry but never authorize one.
-    explicit = str(evidence.get("error") or "").strip()
-    veto = "\n".join((stderr, explicit, str(error)))
-    for label, pattern in _DENIALS:
-        if re.search(pattern, detail, re.I) or (label != "invalid_output"
-                                              and re.search(pattern, veto, re.I)):
-            return permanent, label
-    if evidence.get("outcome_unknown") is True:
-        return permanent, "outcome_unknown"
-    status = evidence.get("http_status")
+        return permanent, kind if isinstance(kind, str) and kind in dict(_DENIALS) else "unclassified"
+
+    # Ordinary output never supplies a positive retry signal. A service
+    # envelope can give a more precise permanent reason.
     output = evidence.get("output")
     if output:
-        # A CLI may emit a decision before returning nonzero. Only an explicit
-        # service error envelope supplies diagnostic status, never a new sample.
         try:
             envelope = json.loads(output)
-        except (TypeError, ValueError):
-            envelope = None
+        except (TypeError, ValueError, RecursionError):
+            return unknown
         if (isinstance(envelope, dict) and envelope.get("type") == "result"
                 and envelope.get("is_error") is True and envelope.get("terminal_reason") == "api_error"):
             code = envelope.get("api_error_status")
@@ -76,33 +75,34 @@ def classify_provider_error(error: BaseException) -> tuple[ProviderErrorKind, st
                 return permanent, "authentication"
             if code == 403:
                 return permanent, "permission"
-        return permanent, "unclassified"
-    if "exit_code" in evidence:
-        code = evidence["exit_code"]
-        if type(code) is not int or code <= 0:
-            return permanent, "unclassified"
-    if len(stderr.strip().splitlines()) > 1:
-        return permanent, "unclassified"
-    if explicit and stderr.strip() and explicit != stderr.strip():
-        # Legacy adapters attach a copy of the same diagnostic with an exit prefix.
-        prefix = f"{(evidence.get('command') or [''])[0]} exited with {evidence.get('exit_code')}: "
-        if explicit != prefix + stderr.strip():
-            return permanent, "unclassified"
-    statuses = {int(m[1]) for m in _STATUS.finditer(veto)}
+        return unknown
+
+    code = evidence.get("exit_code")
+    if "exit_code" in evidence and (type(code) is not int or code <= 0):
+        return unknown
+    status = evidence.get("http_status")
+    if "http_status" in evidence and (type(status) is not int or status not in _REASONS):
+        if type(status) is int:
+            return permanent, {401: "authentication", 403: "permission"}.get(status, "unclassified")
+        return unknown
+
+    # Strip only the known adapter prefix, leaving every diagnostic subject
+    # to the same full-message check. Never scan argv or the task body.
+    command = evidence.get("command")
+    prefix = f"{command[0]} exited with {code}: " if isinstance(command, (list, tuple)) and command else ""
+    messages = set()
+    for field in (str(error), evidence.get("stderr", ""), evidence.get("error", "")):
+        if not isinstance(field, str):
+            return unknown
+        value = field.removeprefix(prefix).strip()
+        if value and value not in ("provider failed", "failed"):
+            messages.add(value)
+    for label, pattern in _DENIALS:
+        if any(re.search(pattern, message, re.I) for message in messages):
+            return permanent, label
+    signals = {_signal(text) for text in messages}
     if status is not None:
-        if type(status) is not int:
-            return permanent, "unclassified"
-        statuses.add(status)
-    if len(statuses) > 1:
-        return permanent, "unclassified"
-    if statuses:
-        status = statuses.pop()
-        if status in (429, 502, 503) and not _STATUS.match(detail) and (
-                stderr.strip() or explicit or "http_status" not in evidence):
-            return permanent, "unclassified"
-        if status in (429, 502, 503):
-            return ProviderErrorKind.TRANSIENT, f"http_{status}"
-        return permanent, {401: "authentication", 403: "permission"}.get(status, "unclassified")
-    if _CONNECTION.match(detail):
-        return ProviderErrorKind.TRANSIENT, "connection_interrupted"
-    return permanent, "unclassified"
+        signals.add(f"http_{status}")
+    if len(signals) != 1 or None in signals:
+        return unknown
+    return ProviderErrorKind.TRANSIENT, signals.pop()

@@ -31,7 +31,25 @@ def strict_json(text):
     def pairs(items):
         require(len(items) == len(dict(items)), "duplicate JSON field")
         return dict(items)
-    return json.loads(text, object_pairs_hook=pairs)
+    def invalid_number(_):
+        raise ValueError("nonfinite JSON number")
+
+    try:
+        value = json.loads(text, object_pairs_hook=pairs, parse_constant=invalid_number)
+        # Check the same UTF-8 round trip used for hashes and persisted evidence.
+        # This also rejects exponent overflow, unpaired surrogates and deep
+        # objects that would not survive embedding in a journal record.
+        pending = [(value, 0)]
+        while pending:
+            item, depth = pending.pop()
+            require(depth <= 128, "JSON nesting exceeds the evidence limit")
+            if isinstance(item, (dict, list)):
+                children = item.values() if isinstance(item, dict) else item
+                pending.extend((child, depth + 1) for child in children)
+        encode(value).encode("utf-8")
+    except (RecursionError, UnicodeError, OverflowError) as exc:
+        raise ValueError("unserializable JSON evidence") from exc
+    return value
 
 
 def _text(value):
@@ -180,6 +198,9 @@ def freeze(workspace, plan, *, previous_additions=None):
             require(kind == "blob" and mode in {"100644", "100755"}, "unsupported base object")
             before = {"mode": mode, "text": _git(root, "cat-file", "blob", oid).decode()}
         after = _regular(root, path)
+        if path not in index and after is not None:
+            require(before is None and path in untracked,
+                    "non-inventoried copy or recreated baseline deletion: " + path)
         if path in index and path not in dirty:
             mode, oid = index[path]
             require(after and after["mode"] == mode
@@ -203,5 +224,8 @@ def freeze(workspace, plan, *, previous_additions=None):
     identity = {"root": str(root), "base": base, "revision": start[0], "workspace": start[1],
                 "index": {p: list(index[p]) for p in sorted(paths & index.keys())},
                 "plan": digest(plan), "gate": digest(config), "changes": sorted(changed),
-                "additions": additions, "objects": {p: digest(v) for p, v in evidence.items()}}
+                # Provenance binds audit and cache receipts. Veto and progress
+                # comparisons use only the present state, including absence.
+                "additions": additions, "evidence": digest(evidence),
+                "objects": {p: digest(v["after"]) for p, v in evidence.items()}}
     return Scope(identity, evidence, order, units, gate)

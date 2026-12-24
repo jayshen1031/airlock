@@ -1,0 +1,83 @@
+"""Reconcile all three #40 reports against an actual synthetic pytest JUnit run."""
+from __future__ import annotations
+
+import sys
+from collections import Counter
+from pathlib import Path
+from xml.etree import ElementTree
+
+
+# Original report order. D = dispatch, W = writes, A = approval/coverage.
+REPORTS = {
+    "52d6cc2": ("test_planned_boundaries", [
+        ("DA", "no_rejected_unit_resampling"),
+        ("DA", "ambiguous_transport_does_not_repeat"),
+        ("A", "recreated_index_deletion"),
+        ("DW", "test_failure_evidence_and_truncation"),
+        ("A", "incomplete_planned_schema"),
+        ("W", "cancellation_after_launcher_exit"),
+        ("DW", "oversize_writer_not_dispatched"),
+        ("DWA", "removed_addition_repair_and_resume"),
+        ("D", "legacy_cli_import_without_fcntl"),
+        ("W", "nested_cancel"),
+    ]),
+    "da9c088": ("test_review_contracts", [
+        ("DA", "whole_rejection_survives_revert_and_regrouping"),
+        ("DA", "retry_veto_in_both_paths"),
+        ("W", "launcher_exit_cannot_leave_redirected_descendants"),
+        ("A", "conflicting_envelopes_are_invalid"),
+        ("DWA", "incomplete_gate_never_writes"),
+        ("A", "index_mode_cannot_disappear"),
+        ("D", "original_grant_path_rechecked"),
+        ("D", "invoke_uses_verified_executable"),
+        ("DA", "removed_addition_cannot_drop_out_of_scope"),
+        ("DA", "malformed_decision_is_blocked_and_audited"),
+    ]),
+    "11122f5": ("test_review_matrix", [
+        ("DWA", "invalid_recovery_never_executes"),
+        ("DA", "conflicting_diagnostics"),
+        ("D", "complete_delayed_input"),
+        ("DA", "removal_identity"),
+        ("DA", "committed_deletion_with_ignored_copy"),
+        ("DW", "controller_loss"),
+        ("DA", "nonfinite_decisions"),
+        ("DWA", "invalid_serialization"),
+        ("A", "coverage_evidence"),
+    ]),
+}
+
+
+# Freeze the accepted scenario counts as well as the finding IDs. A
+# filtered JUnit report must not pass by retaining a single parameter.
+EXPECTED = {
+    "52d6cc2": (1, 5, 2, 1, 2, 1, 1, 1, 1, 1),
+    "da9c088": (1, 6, 1, 9, 2, 1, 2, 1, 1, 5),
+    "11122f5": (6, 7, 1, 2, 1, 1, 4, 2, 1),
+}
+
+
+def check(path):
+    cases = ElementTree.parse(path).findall(".//testcase")
+    counts = Counter()
+    failed = []
+    for commit, (module, checks) in REPORTS.items():
+        for number, (axes, key) in enumerate(checks, start=1):
+            matches = [case for case in cases if case.get("classname", "").split(".")[-1] == module
+                       and case.get("name", "").split("[")[0] == "test_" + key]
+            names = {case.get("name") for case in matches}
+            valid = len(names) == len(matches) == EXPECTED[commit][number - 1] and all(
+                child.tag not in ("skipped", "error", "failure") for case in matches for child in case)
+            label = f"{commit}/{number}"
+            if not valid:
+                failed.append(label)
+            else:
+                counts.update(axes)
+            print(label, axes, key, len(matches), "pass" if valid else "incomplete")
+    total = sum(len(checks) for _, checks in REPORTS.values())
+    if failed or total != 29:
+        raise SystemExit(f"Incomplete matrix ({total} rows): {failed}")
+    print(f"{total} findings reconciled. Dispatch {counts['D']}, writes {counts['W']}, approval {counts['A']}.")
+
+
+if __name__ == "__main__":
+    check(Path(sys.argv[1]))
