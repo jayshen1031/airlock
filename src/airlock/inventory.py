@@ -1,0 +1,174 @@
+"""Host-owned scope and evidence inventory for planned reviews."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import stat
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from .git_workspace import GitWorkspace
+from .test_gate import CONFIG_PATH, load_test_gate
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def digest(value):
+    return hashlib.sha256(encode(value).encode()).hexdigest()
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def strict_json(text):
+    def pairs(items):
+        require(len(items) == len(dict(items)), "duplicate JSON field")
+        return dict(items)
+    return json.loads(text, object_pairs_hook=pairs)
+
+
+def _text(value):
+    return isinstance(value, str) and bool(value.strip()) and "\0" not in value
+
+
+def _key(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", value)
+
+
+def _names(items):
+    return isinstance(items, list) and all(_text(i) for i in items) and len(set(items)) == len(items)
+
+
+def validate_plan(plan):
+    fields = {"version", "base", "task", "author", "reviewers", "policy", "grant",
+              "requirements", "history", "units", "batch_bytes"}
+    require(type(plan) is dict and set(plan) == fields and type(plan["version"]) is int
+            and plan["version"] == 1, "invalid plan fields or version")
+    require(_text(plan["base"]) and re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", plan["base"])
+            and all(_text(plan[k]) for k in ("task", "policy", "grant"))
+            and _key(plan["author"]) and type(plan["batch_bytes"]) is int
+            and plan["batch_bytes"] > 0, "invalid plan binding")
+    for key in ("reviewers", "requirements", "history"):
+        table = plan[key]
+        require(type(table) is dict and (table or key == "history")
+                and all(_key(k) and _text(v) for k, v in table.items()), "invalid " + key)
+    require(plan["author"].casefold() not in {k.casefold() for k in plan["reviewers"]},
+            "author cannot review")
+    units = plan["units"]
+    require(isinstance(units, list) and units, "empty inventory")
+    seen = set()
+    for unit in units:
+        lists = ("paths", "requires", "history", "requirements")
+        require(type(unit) is dict and set(unit) == {"id", "question", *lists}
+                and _key(unit["id"]) and unit["id"] not in seen and _text(unit["question"])
+                and all(_names(unit[k]) for k in lists) and unit["paths"], "invalid or duplicate unit")
+        seen.add(unit["id"])
+    for key in ("history", "requirements"):
+        require({name for u in units for name in u[key]} == set(plan[key]), "unmapped " + key)
+    return units
+
+
+class PlannedWorkspace(GitWorkspace):
+    """The run ledger is checked separately from the candidate."""
+
+    @classmethod
+    def _audit_excluded(cls, path):
+        return path == ".airlock/runs" or path.startswith(".airlock/runs/") or super()._audit_excluded(path)
+
+    @staticmethod
+    def _git_paths(cwd, *args):
+        return [p for p in GitWorkspace._git_paths(cwd, *args) if not p.startswith(".airlock/runs/")]
+
+
+def _git(root, *args):
+    result = subprocess.run(["git", *args], cwd=root, capture_output=True)
+    require(result.returncode == 0, "candidate inventory unavailable")
+    return result.stdout
+
+
+def _regular(root, name):
+    path = root / name
+    require(not Path(name).is_absolute() and ".." not in Path(name).parts
+            and path.relative_to(root).as_posix() == name and path.resolve() == path
+            and not name.startswith((".git/", ".airlock/runs/")), "unsupported or linked path: " + name)
+    if not path.exists():
+        return None
+    mode = path.lstat().st_mode
+    require(stat.S_ISREG(mode), "non-regular evidence: " + name)
+    return {"mode": "100755" if mode & stat.S_IXUSR else "100644", "text": path.read_bytes().decode()}
+
+
+@dataclass(frozen=True)
+class Scope:
+    identity: dict
+    evidence: dict
+    order: tuple[str, ...]
+    units: dict
+    test: object
+
+    @property
+    def candidate(self):
+        return digest(self.identity)
+
+
+def ordered(units):
+    result = []
+    waiting = set(units)
+    while waiting:
+        ready = sorted(k for k in waiting if set(units[k]["requires"]) <= set(result))
+        require(ready, "cyclic or missing dependencies")
+        result.extend(ready)
+        waiting.difference_update(ready)
+    return tuple(result)
+
+
+def freeze(workspace, plan):
+    units = {u["id"]: u for u in validate_plan(plan)}
+    order = ordered(units)
+    root = workspace.root
+    base = plan["base"]
+    require(_git(root, "cat-file", "-t", base).strip() == b"commit", "base must be a commit")
+    start = workspace.revision_identity(), workspace.snapshot().fingerprint
+    require(not _git(root, "ls-files", "-u"), "unmerged index")
+    paths = {p for u in units.values() for p in u["paths"]}
+    tracked = set(workspace._git_paths(root, "diff", "--no-renames", "--no-ext-diff",
+                                        "--name-only", "-z", base, "--"))
+    untracked = set(workspace._git_paths(root, "ls-files", "-z", "--others", "--exclude-standard"))
+    staged = set(workspace._git_paths(root, "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD"))
+    dirty = set(workspace._git_paths(root, "diff", "--no-renames", "--name-only", "-z"))
+    require(not staged & dirty, "partially staged files must be reconciled")
+    changed = tracked | untracked
+    require(changed <= paths, "missing changes: " + repr(sorted(changed - paths)))
+    require(not _git(root, "ls-files", "-z", "--", ".airlock/runs"), "tracked run artifacts")
+    entries = {}
+    for line in _git(root, "ls-tree", "-rz", base).split(b"\0"):
+        if line:
+            meta, raw = line.split(b"\t", 1)
+            mode, kind, oid = meta.decode().split()
+            entries[raw.decode()] = (mode, kind, oid)
+    evidence = {}
+    for path in sorted(paths):
+        before = None
+        if path in entries:
+            mode, kind, oid = entries[path]
+            require(kind == "blob" and mode in {"100644", "100755"}, "unsupported base object")
+            before = {"mode": mode, "text": _git(root, "cat-file", "blob", oid).decode()}
+        after = _regular(root, path)
+        require(before or after, "missing evidence: " + path)
+        require(all("\0" not in v["text"] for v in (before, after) if v), "binary evidence: " + path)
+        evidence[path] = {"before": before, "after": after}
+    config = _regular(root, CONFIG_PATH.as_posix())
+    gate = load_test_gate(root)
+    require(gate is not None, "planned review requires a configured test gate")
+    end = workspace.revision_identity(), workspace.snapshot().fingerprint
+    require(start == end, "candidate changed while freezing")
+    identity = {"root": str(root), "base": base, "revision": start[0], "workspace": start[1],
+                "plan": digest(plan), "gate": digest(config), "changes": sorted(changed),
+                "objects": {p: digest(v) for p, v in evidence.items()}}
+    return Scope(identity, evidence, order, units, gate)
