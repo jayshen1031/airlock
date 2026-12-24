@@ -148,7 +148,8 @@ def test_unknown_metrics(tmp_path, mode):
             if mode == "lost":
                 raise Halt("lost")
             if mode == "success":
-                return {"evidence": {"outcome_unknown": False}}
+                return {"evidence": {"outcome_unknown": False, "exit_code": 0,
+                                     "timed_out": False, "output": ""}, "next": {}}
             raise ProviderError("timeout", {"timed_out": True, "outcome_unknown": True})
 
         def guard():

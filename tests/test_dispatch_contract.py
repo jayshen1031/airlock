@@ -51,6 +51,7 @@ def inventory():
 # Each entry owns only the named effects. Counts also catch additional
 # calls inside an existing owner. The CLI never owns provider or journal I/O.
 OWNERS = {
+    "_provider_group._active.current": "execute",
     "_provider_group.main": "Popen",
     "accounting.metrics": "execute",
     "adapters/base.AgentAdapter.run": "run",
@@ -74,12 +75,11 @@ OWNERS = {
     "journal.lease": "execute",
     "journal.restore": "commit",
     "owned_process.owned_process": "Popen",
-    "planned.Round.__init__": "record",
     "planned.Round.repair": "execute_unit",
     "planned.Round.review": "execute_unit execute_unit finalize record",
     "planned.Round.units": "execute_unit record",
-    "planned._check_receipt": "_receipt",
-    "planned._drive": "record record restore",
+    "journal.receipt_status": "_receipt",
+    "planned._drive": "record record record restore",
     "planned.execute_unit": "execute execute execute",
     "planned.execute_unit.gate": "run_test_gate",
     "planned.execute_unit.read": "read_packet",

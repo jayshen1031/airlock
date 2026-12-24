@@ -1,4 +1,4 @@
-"""Reconcile all five #40 reports against an actual synthetic pytest JUnit run."""
+"""Reconcile all six #40 reports against an actual synthetic pytest JUnit run."""
 from __future__ import annotations
 
 import sys
@@ -64,12 +64,22 @@ REPORTS = {
         ("A", "stream_bound"),
         ("DWA", "cancel_inspection"),
     ]),
+    "3447618": ("test_compound", [
+        ("DA", "intermediate_removal"),
+        ("DW", "drift_then_restore"),
+        ("DW", "cancel_suspended"),
+        ("DWA", "writer_encoding"),
+        ("W", "writer_accounting"),
+        ("A", "receipt_gap"),
+        ("D", "timeout_identity"),
+    ]),
 }
 
 
 # Freeze the accepted scenario counts as well as the finding IDs. A
 # filtered JUnit report must not pass by retaining a single parameter.
 EXPECTED = {
+    "3447618": (1, 1, 2, 2, 5, 1, 2),
     "52d6cc2": (1, 5, 2, 1, 2, 1, 1, 1, 1, 1),
     "da9c088": (1, 6, 1, 9, 2, 1, 2, 1, 1, 5),
     "4151577": (3, 2, 2, 2, 2, 4, 2, 1),
@@ -101,7 +111,7 @@ def check(path):
                 counts.update(axes)
             print(label, axes, key, len(matches), "pass" if valid else "incomplete")
     total = sum(len(checks) for _, checks in REPORTS.values())
-    if failed or total != 45:
+    if failed or total != 52:
         raise SystemExit(f"Incomplete matrix ({total} rows): {failed}")
     print(f"{total} findings reconciled. Dispatch {counts['D']}, writes {counts['W']}, approval {counts['A']}.")
 

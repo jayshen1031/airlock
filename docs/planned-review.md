@@ -92,30 +92,32 @@ writes. Legacy runs stay readable as historical artifacts and cannot resume.
 
 ## Acceptance checks
 
-The [acceptance matrix](../scripts/check-review-matrix.py) links all five
+The [acceptance matrix](../scripts/check-review-matrix.py) links all six
 independent reports to synthetic checks. D measures dispatch, W covers
 write behavior, and A checks whether a result can permit approval. One
 finding can exercise several controls. Numbers follow each report in order.
 
-| Contract | [52d6cc2](../tests/test_planned_boundaries.py) | [da9c088](../tests/test_review_contracts.py) | [11122f5](../tests/test_review_matrix.py) | [50419ac](../tests/test_review_acceptance.py) | [4151577](../tests/test_convergence.py) | Required behavior |
-| --- | --- | --- | --- | --- | --- | --- |
-| Evidence identity | 1, 3, 8 | 1, 6, 7, 8, 9 | 4, 5 | 3, 4 | 2, 4, 5 | Check the baseline, index, visible inventory and worktree. Compare vetoes by current contents and modes, keeping removal provenance separately. Revalidate authorization and the selected executable. |
-| Execution | 2, 4, 6, 7, 9, 10 | 2, 3, 5 | 1, 2, 3, 6 | 1, 5, 6, 7 | 3, 8 | No fallback from recovery to repair. Require concordant retry evidence. Deliver complete input and stop the provider group on controller loss or timeout. |
-| Decisions | 5 | 4, 10 | 7, 8, 9 | 2, 8 | 1, 6, 7 | Require one complete decision and a complete typed test receipt. Invalid model output must remain blocked through recovery and replay. |
+| Contract | [52d6cc2](../tests/test_planned_boundaries.py) | [da9c088](../tests/test_review_contracts.py) | [11122f5](../tests/test_review_matrix.py) | [50419ac](../tests/test_review_acceptance.py) | [4151577](../tests/test_convergence.py) | [3447618](../tests/test_compound.py) | Required behavior |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Evidence identity | 1, 3, 8 | 1, 6, 7, 8, 9 | 4, 5 | 3, 4 | 2, 4, 5 | 1, 2, 7 | Check the baseline, index, visible inventory and worktree. Compare vetoes by current contents and modes, keeping removal provenance separately. Revalidate authorization and the selected executable. |
+| Execution | 2, 4, 6, 7, 9, 10 | 2, 3, 5 | 1, 2, 3, 6 | 1, 5, 6, 7 | 3, 8 | 3, 4, 5 | No fallback from recovery to repair. Require concordant retry evidence. Deliver complete input and stop the provider group on controller loss or timeout. |
+| Decisions | 5 | 4, 10 | 7, 8, 9 | 2, 8 | 1, 6, 7 | 6 | Require one complete decision and a complete typed test receipt. Invalid model output must remain blocked through recovery and replay. |
 
-The 45 findings map to 121 scenarios. The CLI tests run synthetic
+The 52 findings map to 135 scenarios. The CLI tests run synthetic
 executables and inspect call logs, filesystem effects and final receipts.
-They exercise controller death and suspension separately, malformed UTF-8
-in repair, resume and replay, and removal after two different additions.
+The compound cases cancel a suspended controller during a writer and a test,
+restore drifted writer output before resuming, and inspect a crash between
+a journal decision and receipt publication. They also cover invalid UTF-8
+in both writer streams and default versus explicit equivalent timeouts.
 CI checks the same JUnit evidence produced by the test command. Missing,
 skipped, duplicate or failing mapped cases stop reconciliation. Run locally
 with `python -m pytest -q --junitxml=report.xml` and
 `python scripts/check-review-matrix.py report.xml`. Keep reports outside
 any candidate you intend to review.
 
-Plan files remain v1. Runtime protocol v5 binds the new gate and execution
-rules. Pre-release v1 through v4 records remain historical only. Reopening
-a v5 run requires the same supplied and resolved plan paths. Invalid evidence
+Plan files remain v1. Runtime protocol v6 binds the new gate and execution
+rules. Pre-release v1 through v5 records remain historical only. Reopening
+a v6 run requires the same supplied and resolved plan paths. Invalid evidence
 is rejected before the journal transaction. Unrepresentable call responses
 leave an explicit failure and a hold on redispatch.
 Evidence must round-trip through finite UTF-8 JSON with at most 128 levels
@@ -147,13 +149,21 @@ The three additional operations use the same handlers as the CLI.
 * `review.checkpoint.inspect` reads an idle run under a shared lock, even
   after cancellation. It reports protocol, head, recorded status, call
   uncertainty and coverage. It never advances the log or resumes a run.
-  A missing protocol remains unknown.
+  A missing protocol remains unknown. Recorded status identifies the journal
+  decision. Only a matching published review.json sets final_receipt.
+  Inspection distinguishes pending, missing, invalid and verified receipts.
+  An authorized resume can finish an interrupted publication after revalidation.
+  An invalid existing receipt blocks recovery.
 
 The bound `review.unit.execute` accepts a controller round and an operation.
 Its caller cannot supply a dispatch callback, retry flag or guard. The
 isolated POSIX owner waits for a permit before starting the command.
 The controller rechecks the candidate after preparation and orders the
-permit against managed cancellation in a database transaction. External
+permit against managed cancellation in a database transaction. The owner
+also reads the same cancellation flag independently through a read-only
+connection bound to the journal file, run and lease. A cancellation request
+records intent. The owner checks before launch and at each polling interval
+even if the controller is suspended. External
 file changes are observable only up to the last check. Cancellation after
 dispatch cannot undo work. Legacy single-call adapters share result checks
 and retry classification and have no planned-run authority.

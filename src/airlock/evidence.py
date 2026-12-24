@@ -32,8 +32,15 @@ def _duration(value):
             and (type(value) is int or math.isfinite(value)))
 
 
-def verify_outcome(evidence):
+def verify_outcome(evidence, *, operation="call"):
     """Check transport completion. A valid result can still be a rejection."""
+    if operation == "writer":
+        if (type(evidence) is not dict or set(evidence) != {"next", "evidence"}
+                or type(evidence["next"]) is not dict):
+            return "invalid"
+        evidence = evidence["evidence"]
+    elif operation != "call":
+        return "invalid"
     if type(evidence) is not dict or not evidence.keys() <= _PROVIDER:
         return "invalid"
     if evidence.get("outcome_unknown") is True or evidence.get("timed_out") is True:

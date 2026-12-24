@@ -70,15 +70,15 @@ def run_child(run, attempt, request, command, *, launch=None):
             timed_out = timed_out or expired
     evidence = {"command": command, "pid": pid, "exit_code": exit_code,
                 "duration_seconds": time.monotonic() - started, "timed_out": timed_out,
-                "outcome_unknown": exit_code is None or timed_out,
-                "output": out.decode(errors="replace"), "stderr": err.decode(errors="replace")}
+                "outcome_unknown": exit_code is None or timed_out}
+    try:
+        evidence.update(output=out.decode("utf-8"), stderr=err.decode("utf-8"))
+    except UnicodeDecodeError:
+        # Retain diagnostic text but never treat a lossy decode as a result.
+        evidence.update(invalid_encoding=True, output=out.decode(errors="replace"),
+                        stderr=err.decode(errors="replace"))
     if timed_out or exit_code != 0:
         raise ProviderError("provider failed", evidence)
-    if request.schema_path is not None:
-        try:
-            out.decode()
-        except UnicodeDecodeError:
-            evidence["invalid_encoding"] = True
     return evidence
 
 

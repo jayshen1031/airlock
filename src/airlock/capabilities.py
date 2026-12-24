@@ -38,7 +38,7 @@ _SPECS = (
     Capability("review.failure.classify", classify_provider_error, "kind,reason", "pure"),
     Capability("review.outcome.verify", verify_outcome, "completion", "pure"),
     Capability("review.test.verify", verify_test, "test_status", "pure"),
-    Capability("review.checkpoint.inspect", inspect_checkpoint, "audit", "read"),
+    Capability("review.checkpoint.inspect", inspect_checkpoint, "audit", "read", ("review.outcome.verify",)),
     Capability("review.checkpoint.commit", commit, "call_receipt", "journal"),
     Capability("review.checkpoint.restore", restore, "response_or_none", "journal",
                ("review.checkpoint.commit",)),

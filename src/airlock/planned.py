@@ -11,7 +11,7 @@ from .evidence import verify_outcome, verify_test
 from .execution import execute
 from .final_review import FINAL_SCHEMA, combine, final_disposition, final_packet, finalize
 from .inventory import PlannedWorkspace, digest, encode, freeze, require, strict_json, validate_plan
-from .journal import Halt, lease, restore, same_record
+from .journal import Halt, _receipt, _check_receipt, lease, receipt_status, restore, same_record
 from .models import ReviewResult, Severity, Verdict
 from .planned_provider import output, read_packet, write_repair
 from .repair import _findings_fingerprint, build_repair_prompt
@@ -50,20 +50,6 @@ def verified_rows(value, questions):
     return value["rows"]
 
 
-def _receipt(run):
-    end = run.records["end"]
-    return {"run": run.store.run_id, "journal": run.head, "candidate": end["candidate"],
-            "binding": digest(run.records["start"]), "result": end["result"],
-            "inventories": {k: digest(v) for k, v in run.records.items() if k.endswith("/inventory")},
-            "finals": {k: digest(v) for k, v in run.records.items()
-                       if "/final/" in k and k.endswith("/commit")}}
-
-
-def _check_receipt(run):
-    require(same_record(strict_json((run.store.path / "review.json").read_text()), _receipt(run)),
-            "receipt missing or changed")
-
-
 def _previous(root, reuse, plan, runtime):
     if not reuse:
         return {"packets": {}, "history": []}
@@ -85,7 +71,7 @@ def _previous(root, reuse, plan, runtime):
 
 
 def _runtime(root, reviewers, writer):
-    return {"root": str(root), "protocol": 5,
+    return {"root": str(root), "protocol": 6,
             "reviewers": {k: v.identity() for k, v in reviewers.items()},
             "writer": writer.identity() if writer else None}
 
@@ -99,8 +85,7 @@ def _add_rejection(history, identity, result, packets):
 
 
 def _writer_next(value):
-    if (type(value) is not dict or verify_outcome(value.get("evidence")) != "complete"
-            or type(value.get("next")) is not dict):
+    if verify_outcome(value, operation="writer") != "complete":
         raise Halt("writer outcome unknown or failed, manual reconciliation required")
     return value["next"]
 
@@ -176,7 +161,6 @@ class Round:
         self.reviewers, self.timeout, self.authorized = reviewers, timeout, authorized
         self.prefix = f"round/{index}/"
         self.scope = freeze(workspace, plan, previous_additions=additions)
-        record(run, self.prefix + "scope", self.scope.identity)
         self.packets = {}
 
     def guard(self):
@@ -278,6 +262,7 @@ def _drive(run, workspace, plan, reviewers, writer, limit, timeout, authorized, 
         require(current.scope.candidate != prior.get("candidate"), "same candidate: replay the existing run")
         # The launch owner checks this snapshot after preparation. The
         # controller checks it again after a read and before a final receipt.
+        record(run, prefix + "scope", current.scope.identity)
         run.preflight = current.guard
         progress.add(digest(current.scope.identity["objects"]))
         resolve_impact({}, {}, scope=current.scope, history=history)
@@ -317,7 +302,9 @@ def planned_review(repository, plan_path, reviewers, *, writer=None, resume=None
     require(not path.is_relative_to(root), "plan must be supplied outside the candidate")
     plan = strict_json(path.read_text(encoding="utf-8"))
     validate_plan(plan)
-    require(1 <= max_iterations <= 10 and math.isfinite(timeout) and timeout > 0, "invalid limits")
+    require(type(max_iterations) is int and 1 <= max_iterations <= 10
+            and type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0, "invalid limits")
+    timeout = float(timeout)
     require(all(v is None or v for v in (resume, reuse, replay)), "empty run identity")
     require(sum(v is not None for v in (resume, reuse, replay)) <= 1, "conflicting recovery modes")
     runtime = _runtime(root, reviewers, writer)
@@ -331,8 +318,10 @@ def planned_review(repository, plan_path, reviewers, *, writer=None, resume=None
         existing = run.records.get("start")
         require(not (resume or replay) or existing is not None, "no resumable manifest")
         require(not replay or "end" in run.records, "no completed receipt")
-        if existing and "end" in run.records and (store.path / "review.json").exists():
-            _check_receipt(run)
+        if existing and "end" in run.records:
+            # Only an authorized resume may finish an interrupted publication.
+            status = receipt_status(run)
+            require(status == "verified" or (resume and status == "missing"), "receipt missing or changed")
         source = existing["reuse"] if existing else reuse
         record(run, "start", {"plan": plan, "runtime": runtime, "timeout": timeout,
                               "authority": [str(supplied), str(path)],
@@ -346,18 +335,18 @@ def planned_review(repository, plan_path, reviewers, *, writer=None, resume=None
         run.authorize = authorized
         try:
             result = _drive(run, workspace, plan, reviewers, writer, max_iterations, timeout, authorized, prior)
+            authorized()
+            run.verify()
+            receipt = _receipt(run)
+            if replay:
+                _check_receipt(run)
+            else:
+                store.write_json("review.json", receipt)
+                rounds = sum(k.endswith("/assessment") for k in run.records)
+                store.write_text("review.md", render_review_markdown(plan["task"], result, round_number=rounds))
+            return result, store
         finally:
             if not replay:
                 snapshot = run.verify(audit=True)
                 store.write_json("metrics.json", metrics(snapshot))
                 store.write_json("coverage.json", progress(snapshot))
-        authorized()
-        run.verify()
-        receipt = _receipt(run)
-        if replay:
-            _check_receipt(run)
-        else:
-            store.write_json("review.json", receipt)
-            rounds = sum(k.endswith("/assessment") for k in run.records)
-            store.write_text("review.md", render_review_markdown(plan["task"], result, round_number=rounds))
-        return result, store

@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -179,13 +180,22 @@ def _check_modes(root, index, dirty):
                     "index and worktree mode disagree: " + name)
 
 
+def _workspace_identity(workspace):
+    # Revision reads do not use the index. Finish both independent reads
+    # at each boundary before continuing with the inventory or its result.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        revision = pool.submit(workspace.revision_identity)
+        snapshot = workspace.snapshot()
+        return revision.result(), snapshot.fingerprint
+
+
 def freeze(workspace, plan, *, previous_additions=None):
     units = {u["id"]: u for u in validate_plan(plan)}
     order = ordered(units)
     root = workspace.root
     base = plan["base"]
     require(_git(root, "cat-file", "-t", base).strip() == b"commit", "base must be a commit")
-    start = workspace.revision_identity(), workspace.snapshot().fingerprint
+    start = _workspace_identity(workspace)
     paths = {p for u in units.values() for p in u["paths"]}
     require(not previous_additions or previous_additions.keys() <= paths,
             "previous addition omitted from the reviewed scope")
@@ -254,6 +264,9 @@ def freeze(workspace, plan, *, previous_additions=None):
                 require(indexed == after, "index and worktree disagree: " + path)
         if before is None:
             if after is None:
+                # A removal proof only covers an absent path. It cannot
+                # stand in for a third, indexed version of this source.
+                require(path not in index, "unreviewed intermediate index version: " + path)
                 require(previous_additions and path in previous_additions, "missing evidence: " + path)
                 additions[path] = previous_additions[path]
                 evidence[path] = {"before": None, "after": None, "removed_addition": additions[path]}
@@ -266,7 +279,7 @@ def freeze(workspace, plan, *, previous_additions=None):
     config = _regular(root, CONFIG_PATH.as_posix())
     gate = load_test_gate(root)
     require(gate is not None, "planned review requires a configured test gate")
-    end = workspace.revision_identity(), workspace.snapshot().fingerprint
+    end = _workspace_identity(workspace)
     _check_modes(root, index, dirty)
     require(start == end and index_bytes == _git(root, "ls-files", "-v", "--stage", "-z"),
             "candidate or index changed while freezing")

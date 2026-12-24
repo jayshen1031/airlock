@@ -1,13 +1,18 @@
 """Derived diagnostics only. No reported count or ratio authorizes approval."""
 from __future__ import annotations
 
+from .evidence import verify_outcome
 from .inventory import strict_json
+from .journal import receipt_status
 
 
-def _call_details(response):
+def _call_details(response, *, writer=False):
     # A guard failure may wrap a failed provider response. Never let an
     # outer record turn an uncertain write into a confirmed outcome.
     data, unknown = response, not response
+    if writer:
+        value = response.get("value") if type(response) is dict else None
+        unknown = verify_outcome(value, operation="writer") != "complete"
     while isinstance(data, dict):
         unknown |= (data.get("outcome_unknown") is True or data.get("timed_out") is True
                     or data.get("error") in ("timeout", "outcome_unknown"))
@@ -27,7 +32,7 @@ def metrics(run):
     calls = []
     for key in dispatches:
         response = log.get(key + "/response", {})
-        data, unknown = _call_details(response)
+        data, unknown = _call_details(response, writer=key.rpartition("/")[0].split("/")[-1] == "writer")
         usage = cost = None
         try:
             envelope = strict_json(data.get("output", ""))
@@ -72,7 +77,8 @@ def progress(run):
             coverage.append({"reviewer": reviewer, "unit": unit["id"],
                              "status": cells[reviewer, unit["id"]],
                              **{k: unit[k] for k in ("paths", "requires", "requirements", "history")}})
+    receipt = receipt_status(run)
     return {"scope": scope, "units": coverage, "reviewers": sorted(plan["reviewers"]),
             "tests": run.records.get(prefix + "tests/1/response"),
             "complete_inventory": prefix + "inventory" in run.records,
-            "final_receipt": "end" in run.records}
+            "receipt_status": receipt, "final_receipt": receipt == "verified"}

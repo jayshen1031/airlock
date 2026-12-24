@@ -41,7 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="task or acceptance criteria the changes should satisfy",
     )
     review.add_argument("--cwd", type=Path, default=Path.cwd())
-    review.add_argument("--timeout", type=float, default=600)
+    review.add_argument("--timeout", type=float, default=600.0)
     repair = subcommands.add_parser(
         "repair", help="review and run a bounded findings-driven repair loop"
     )
@@ -49,7 +49,7 @@ def build_parser() -> argparse.ArgumentParser:
     repair.add_argument("--reviewer", choices=("claude", "codex"))
     repair.add_argument("--task")
     repair.add_argument("--cwd", type=Path, default=Path.cwd())
-    repair.add_argument("--timeout", type=float, default=600)
+    repair.add_argument("--timeout", type=float, default=600.0)
     repair.add_argument("--max-iterations", type=int, default=3)
     for command in (review, repair):
         command.add_argument("--plan", type=Path, help="trusted external planned review JSON")

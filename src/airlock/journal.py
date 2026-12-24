@@ -111,7 +111,10 @@ class Journal:
             self.check()
             self.authorize()
             self.check()
-            yield
+            # This private control pipe belongs to one launch only. The
+            # isolated owner must observe cancel even if we are suspended.
+            path = self.store.path / "journal.sqlite3"
+            yield [str(path), path.as_uri() + "?mode=ro", self.identity, self.store.run_id, self.token]
 
     def put(self, name, value, *, status="running"):
         require(self.token is not None, "strict replay has no such evidence: " + name)
@@ -166,6 +169,39 @@ def lease(store, *, create=False, readonly=False):
         if conn:
             conn.close()
         os.close(fd)
+
+
+def _receipt(run):
+    end = run.records["end"]
+    return {"run": run.store.run_id, "journal": run.head, "candidate": end["candidate"],
+            "binding": digest(run.records["start"]), "result": end["result"],
+            "inventories": {k: digest(v) for k, v in run.records.items() if k.endswith("/inventory")},
+            "finals": {k: digest(v) for k, v in run.records.items()
+                       if "/final/" in k and k.endswith("/commit")}}
+
+
+def receipt_status(run):
+    """A journal decision and the independently published receipt are separate facts."""
+    if "end" not in run.records:
+        return "pending"
+    try:
+        run.store._verify_directory()
+        fd = os.open("review.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=run.store._run_fd)
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return "invalid"
+            stored = strict_json(stream.read())
+        return "verified" if same_record(stored, _receipt(run)) else "invalid"
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, TypeError, ValueError, KeyError, RecursionError):
+        return "invalid"
+
+
+def _check_receipt(run):
+    require(receipt_status(run) == "verified", "receipt missing or changed")
 
 
 def inspect_checkpoint(repository, run_id):

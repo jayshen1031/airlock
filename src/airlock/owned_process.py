@@ -1,6 +1,7 @@
 """One POSIX lifetime owner for configured gates and planned providers."""
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -50,11 +51,12 @@ def owned_process(command, cwd, deadline, *, launch=None, permit=nullcontext, **
         passed = (channel.fileno(), reader) + ((fd,) if fd >= 0 else ())
         process = subprocess.Popen(args, cwd=cwd, start_new_session=True, pass_fds=passed,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+        watch.close()
         owner = Owner(process, live, channel, deadline)
         try:
             # The isolated owner cannot start the target until this permit.
-            with permit():
-                live.write(b"1")
+            with permit() as binding:
+                live.write(json.dumps(binding).encode("ascii") + b"\n")
                 live.flush()
             yield owner
         finally:
